@@ -629,10 +629,12 @@ def keeper_search_conversations(query, limit=10, conversation_id=None):
             "role": row[2],
             "created_at_utc": row[3],
             "text": row[4],
+            "content": row[4],
             "relevance": row[5]
         }
         for row in rows
     ]
+
 
 
 def stage11_retrieve_memory(query, limit=10):
