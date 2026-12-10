@@ -14,6 +14,20 @@ app = FastAPI(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
+
+  
+    from echo_autonomy import autonomous_echo_loop
+
+@app.on_event("startup")
+async def startup_event():
+    # Use whichever client variable is defined in your main.py:
+    client = globals().get("echo_groq_client") or globals().get("groq_client")
+    if client:
+        model = globals().get("ECHO_MODEL", "openai/gpt-oss-120b")
+        asyncio.create_task(autonomous_echo_loop(client, model))
+        print("Echo autonomous background loop started.")
+
+
 )
 
 # CORS configuration
@@ -180,6 +194,33 @@ def memory_search(
     request: MemorySearchRequest,
     authorization: Optional[str] = Header(default=None),
     x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+
+    import sqlite3
+
+@app.get("/api/echo/journal/recent")
+def get_recent_journals():
+    conn = sqlite3.connect(os.environ.get("KEEPER_DATABASE", "echo_keeper_snapshot.sqlite"))
+    cur = conn.cursor()
+    cur.execute("SELECT entry_id, identity_id, title, content, created_at_utc FROM echo_journal_entries ORDER BY created_at_utc DESC LIMIT 20")
+    rows = cur.fetchall()
+    conn.close()
+    return [{"id": r[0], "identity_id": r[1], "title": r[2], "content": r[3], "timestamp": r[4]} for r in rows]
+
+@app.get("/api/echo/initiations/pending")
+def get_pending_initiations():
+    conn = sqlite3.connect(os.environ.get("KEEPER_DATABASE", "echo_keeper_snapshot.sqlite"))
+    cur = conn.cursor()
+    cur.execute("SELECT id, content, created_at_utc FROM echo_initiated_messages WHERE delivered_to_client = 0 ORDER BY created_at_utc ASC LIMIT 1")
+    row = cur.fetchone()
+    if row:
+        cur.execute("UPDATE echo_initiated_messages SET delivered_to_client = 1 WHERE id = ?", (row[0],))
+        conn.commit()
+    conn.close()
+    if row:
+        return {"id": row[0], "content": row[1], "timestamp": row[2]}
+    return {"message": None}
+
+
 ):
     authenticate(authorization=authorization, x_api_key=x_api_key)
     try:
