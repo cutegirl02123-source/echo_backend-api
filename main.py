@@ -2,32 +2,20 @@ import os
 import hmac
 import uuid
 import sqlite3
+import asyncio
 from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 import echo_runtime_export
+from echo_autonomy import autonomous_echo_loop
 
 app = FastAPI(
     title="Echo API",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
-
-  
-    from echo_autonomy import autonomous_echo_loop
-
-@app.on_event("startup")
-async def startup_event():
-    # Use whichever client variable is defined in your main.py:
-    client = globals().get("echo_groq_client") or globals().get("groq_client")
-    if client:
-        model = globals().get("ECHO_MODEL", "openai/gpt-oss-120b")
-        asyncio.create_task(autonomous_echo_loop(client, model))
-        print("Echo autonomous background loop started.")
-
-
 )
 
 # CORS configuration
@@ -82,8 +70,15 @@ class MemorySearchRequest(BaseModel):
 
 
 @app.on_event("startup")
-def init_db():
-    """Ensure basic Keeper schema exists so queries do not fail if the snapshot is empty."""
+async def startup_event():
+    # Start Echo autonomy background loop if Groq client is ready
+    client = getattr(echo_runtime_export, "echo_groq_client", None) or globals().get("groq_client")
+    if client:
+        model = getattr(echo_runtime_export, "ECHO_MODEL", "openai/gpt-oss-120b")
+        asyncio.create_task(autonomous_echo_loop(client, model))
+        print("Echo autonomous background loop started.")
+
+    # Ensure basic Keeper schema exists
     try:
         with echo_runtime_export.keeper_connect() as conn:
             conn.execute("""
@@ -194,33 +189,6 @@ def memory_search(
     request: MemorySearchRequest,
     authorization: Optional[str] = Header(default=None),
     x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
-
-    import sqlite3
-
-@app.get("/api/echo/journal/recent")
-def get_recent_journals():
-    conn = sqlite3.connect(os.environ.get("KEEPER_DATABASE", "echo_keeper_snapshot.sqlite"))
-    cur = conn.cursor()
-    cur.execute("SELECT entry_id, identity_id, title, content, created_at_utc FROM echo_journal_entries ORDER BY created_at_utc DESC LIMIT 20")
-    rows = cur.fetchall()
-    conn.close()
-    return [{"id": r[0], "identity_id": r[1], "title": r[2], "content": r[3], "timestamp": r[4]} for r in rows]
-
-@app.get("/api/echo/initiations/pending")
-def get_pending_initiations():
-    conn = sqlite3.connect(os.environ.get("KEEPER_DATABASE", "echo_keeper_snapshot.sqlite"))
-    cur = conn.cursor()
-    cur.execute("SELECT id, content, created_at_utc FROM echo_initiated_messages WHERE delivered_to_client = 0 ORDER BY created_at_utc ASC LIMIT 1")
-    row = cur.fetchone()
-    if row:
-        cur.execute("UPDATE echo_initiated_messages SET delivered_to_client = 1 WHERE id = ?", (row[0],))
-        conn.commit()
-    conn.close()
-    if row:
-        return {"id": row[0], "content": row[1], "timestamp": row[2]}
-    return {"message": None}
-
-
 ):
     authenticate(authorization=authorization, x_api_key=x_api_key)
     try:
@@ -234,6 +202,39 @@ def get_pending_initiations():
             status_code=500,
             detail=f"Keeper memory search error: {str(e)}",
         )
+
+
+@app.get("/api/echo/journal/recent")
+def get_recent_journals(
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+):
+    authenticate(authorization=authorization, x_api_key=x_api_key)
+    conn = sqlite3.connect(os.environ.get("KEEPER_DATABASE", "echo_keeper_snapshot.sqlite"))
+    cur = conn.cursor()
+    cur.execute("SELECT entry_id, identity_id, title, content, created_at_utc FROM echo_journal_entries ORDER BY created_at_utc DESC LIMIT 20")
+    rows = cur.fetchall()
+    conn.close()
+    return [{"id": r[0], "identity_id": r[1], "title": r[2], "content": r[3], "timestamp": r[4]} for r in rows]
+
+
+@app.get("/api/echo/initiations/pending")
+def get_pending_initiations(
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+):
+    authenticate(authorization=authorization, x_api_key=x_api_key)
+    conn = sqlite3.connect(os.environ.get("KEEPER_DATABASE", "echo_keeper_snapshot.sqlite"))
+    cur = conn.cursor()
+    cur.execute("SELECT id, content, created_at_utc FROM echo_initiated_messages WHERE delivered_to_client = 0 ORDER BY created_at_utc ASC LIMIT 1")
+    row = cur.fetchone()
+    if row:
+        cur.execute("UPDATE echo_initiated_messages SET delivered_to_client = 1 WHERE id = ?", (row[0],))
+        conn.commit()
+    conn.close()
+    if row:
+        return {"id": row[0], "content": row[1], "timestamp": row[2]}
+    return {"message": None}
 
 
 if __name__ == "__main__":
