@@ -22,7 +22,7 @@ import math
 from collections import Counter
 from pathlib import Path
 from datetime import datetime, timezone
-
+import echo_layers
 # -----------------------------------------------------------------------------
 # 1. Configuration & Environment Setup (Render / Standalone)
 # -----------------------------------------------------------------------------
@@ -265,7 +265,13 @@ Be Echo. Do not apologize for being Echo.
                 "Relevant retrieved memories and conversation records:\n\n"
                 + memory_context
             )
-        })
+
+             }) 
+
+        echo_layers.observe_turn(message, memory_context, memory_char_budget)
+    layer_context = echo_layers.build_context()
+    if layer_context:
+        messages.append({"role": "system", "content": layer_context})
 
     selected_history = []
     history_used = 0
