@@ -10,12 +10,12 @@ from typing import List
 # Layer tracking (shared state)
 # ------------------------------------------------------------
 _ACTIVE_LAYERS = {
-    "sensory": False,
-    "state": False,
-    "affect": False,
-    "environment": False,
-    "reflection": False,
-    "autonomy": False,
+    "sensory": True,
+    "state": True,
+    "affect": True,
+    "environment": True,
+    "reflection": True,
+    "autonomy": True,
 }
 
 def mark_layer_used(layer_name: str) -> None:
