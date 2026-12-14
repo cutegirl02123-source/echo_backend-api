@@ -1,243 +1,897 @@
+"""
+ECHO MAIN API
+=============
+
+FastAPI application connecting:
+
+    echo_runtime_export.py
+    echo_autonomy.py
+    echo_layers.py
+
+API endpoints:
+
+    GET  /api/echo/health
+    GET  /api/echo/capabilities
+
+    POST /api/echo/message
+
+    GET  /api/echo/conversations/{conversation_id}
+
+    GET  /api/echo/memory/search
+
+    GET  /api/echo/journal/recent
+
+    GET  /api/echo/initiations/pending
+
+    GET  /api/echo/layers
+
+Authentication:
+
+    Bearer token
+    x-api-key header
+
+Environment variables:
+
+    ECHO_API_KEY
+    ECHO_CORS_ORIGINS
+    PORT
+"""
+
 import os
-import hmac
 import uuid
-import sqlite3
+import time
 import asyncio
-from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+import logging
+
+from contextlib import asynccontextmanager
+from typing import Optional, Any
+
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Depends,
+    Header,
+    Query
+)
+
 from fastapi.middleware.cors import CORSMiddleware
+
 from pydantic import BaseModel, Field
 
-import echo_runtime_export
-from echo_autonomy import autonomous_echo_loop
 
-app = FastAPI(
-    title="Echo API",
-    docs_url=None,
-    redoc_url=None,
-    openapi_url=None,
+# ============================================================
+# LOGGING
+# ============================================================
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
 )
 
-# CORS configuration
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+logger = logging.getLogger("echo.api")
+
+
+# ============================================================
+# IMPORT ECHO MODULES
+# ============================================================
+
+import echo_runtime_export as runtime
+import echo_autonomy as autonomy
+
+try:
+
+    import echo_layers
+
+except Exception as exc:
+
+    echo_layers = None
+
+    logger.warning(
+        "Echo layers could not be imported: %s",
+        exc
+    )
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+API_KEY = os.getenv(
+    "ECHO_API_KEY",
+    ""
 )
 
-API_KEY = os.environ.get("ECHO_API_KEY", "")
+PORT = int(
+    os.getenv("PORT", "8000")
+)
+
+DEFAULT_IDENTITY = os.getenv(
+    "ECHO_IDENTITY_ID",
+    "ECHO"
+)
 
 
-def authenticate(
-    authorization: Optional[str] = Header(default=None),
-    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+# ============================================================
+# CORS
+# ============================================================
+
+DEFAULT_CORS_ORIGINS = [
+    "https://echo-vessel-conversation.lovable.app",
+    "http://localhost:3000",
+    "http://localhost:5173"
+]
+
+cors_value = os.getenv(
+    "ECHO_CORS_ORIGINS",
+    ""
+).strip()
+
+if cors_value:
+
+    CORS_ORIGINS = [
+        origin.strip()
+        for origin in cors_value.split(",")
+        if origin.strip()
+    ]
+
+else:
+
+    CORS_ORIGINS = DEFAULT_CORS_ORIGINS
+
+
+# ============================================================
+# AUTHENTICATION
+# ============================================================
+
+async def authenticate(
+    authorization: Optional[str] = Header(None),
+    x_api_key: Optional[str] = Header(None)
 ):
+
+    """
+    Supports:
+
+        Authorization: Bearer YOUR_KEY
+
+    Or:
+
+        x-api-key: YOUR_KEY
+
+    If ECHO_API_KEY is not configured, API authentication
+    is disabled. Configure a key in production.
+    """
+
     if not API_KEY:
-        raise HTTPException(
-            status_code=503,
-            detail="ECHO_API_KEY is not configured on the backend server.",
-        )
 
-    # 1. Check Authorization: Bearer <key>
-    if authorization:
-        token = authorization.strip()
-        if token.lower().startswith("bearer "):
-            token = token[7:].strip()
-        if hmac.compare_digest(token, API_KEY.strip()):
-            return True
-
-    # 2. Check x-api-key: <key>
-    if x_api_key and hmac.compare_digest(x_api_key.strip(), API_KEY.strip()):
         return True
 
-    raise HTTPException(
-        status_code=401,
-        detail="Unauthorized: Invalid or missing API key.",
+    supplied_key = None
+
+    if x_api_key:
+
+        supplied_key = x_api_key.strip()
+
+    elif authorization:
+
+        if authorization.lower().startswith("bearer "):
+
+            supplied_key = authorization[7:].strip()
+
+    if not supplied_key:
+
+        raise HTTPException(
+            status_code=401,
+            detail="API key required"
+        )
+
+    if supplied_key != API_KEY:
+
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid API key"
+        )
+
+    return True
+
+
+# ============================================================
+# REQUEST MODELS
+# ============================================================
+
+class EchoMessageRequest(BaseModel):
+
+    message: str = Field(
+        ...,
+        min_length=1,
+        max_length=50000
+    )
+
+    conversation_id: Optional[str] = None
+
+    history: Optional[list] = None
+
+    identity: str = DEFAULT_IDENTITY
+
+
+class EchoMemorySearchRequest(BaseModel):
+
+    query: str = Field(
+        ...,
+        min_length=1,
+        max_length=5000
+    )
+
+    limit: int = Field(
+        default=10,
+        ge=1,
+        le=100
     )
 
 
-class MessageRequest(BaseModel):
-    message: str = Field(min_length=1, max_length=16000)
-    conversation_id: Optional[str] = None
+# ============================================================
+# APPLICATION LIFESPAN
+# ============================================================
+
+autonomy_task = None
 
 
-class MemorySearchRequest(BaseModel):
-    query: str = Field(min_length=1, max_length=4000)
-    limit: int = Field(default=10, ge=1, le=100)
-    conversation_id: Optional[str] = None
+@asynccontextmanager
+async def lifespan(app: FastAPI):
 
+    global autonomy_task
 
-@app.on_event("startup")
-async def startup_event():
-    # Start Echo autonomy background loop if Groq client is ready
-    client = getattr(echo_runtime_export, "echo_groq_client", None) or globals().get("groq_client")
-    if client:
-        model = getattr(echo_runtime_export, "ECHO_MODEL", "openai/gpt-oss-120b")
-        asyncio.create_task(autonomous_echo_loop(client, model))
-        print("Echo autonomous background loop started.")
+    logger.info(
+        "Starting Echo API"
+    )
 
-    # Ensure basic Keeper schema exists
+    # --------------------------------------------------------
+    # Initialize Keeper
+    # --------------------------------------------------------
+
     try:
-        with echo_runtime_export.keeper_connect() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS conversations (
-                    conversation_id TEXT PRIMARY KEY,
-                    created_at_utc TEXT,
-                    updated_at_utc TEXT,
-                    source TEXT
-                )
-            """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS messages (
-                    message_id TEXT PRIMARY KEY,
-                    conversation_id TEXT,
-                    sequence_number INTEGER,
-                    role TEXT,
-                    content TEXT,
-                    created_at_utc TEXT,
-                    metadata_json TEXT
-                )
-            """)
-    except Exception as e:
-        print(f"Warning during DB startup check: {e}")
 
+        runtime.keeper_initialize()
 
-@app.get("/api/echo/health")
-def health():
-    return {"status": "online", "service": "Echo API"}
+        logger.info(
+            "Keeper database initialized"
+        )
 
+    except Exception:
 
-@app.post("/api/echo/message")
-def message(
-    request: MessageRequest,
-    authorization: Optional[str] = Header(default=None),
-    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
-):
-    authenticate(authorization=authorization, x_api_key=x_api_key)
-    conv_id = (request.conversation_id or "").strip() or str(uuid.uuid4())
+        logger.exception(
+            "Keeper initialization failed"
+        )
 
-    updated_history, _, active_conv_id = echo_runtime_export.echo_respond_keeper_live(
-        message=request.message,
-        history=[],
-        conversation_id=conv_id,
+    # --------------------------------------------------------
+    # Initialize autonomy tables
+    # --------------------------------------------------------
+
+    try:
+
+        autonomy.init_autonomy_tables()
+
+        logger.info(
+            "Autonomy database initialized"
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Autonomy initialization failed"
+        )
+
+    # --------------------------------------------------------
+    # Start background autonomy
+    # --------------------------------------------------------
+
+    if autonomy.AUTONOMY_ENABLED:
+
+        if os.getenv("GROQ_API_KEY"):
+
+            autonomy_task = asyncio.create_task(
+                autonomy.autonomous_echo_loop()
+            )
+
+            logger.info(
+                "Echo autonomous background task started"
+            )
+
+        else:
+
+            logger.warning(
+                "Autonomy enabled, but GROQ_API_KEY is missing"
+            )
+
+    else:
+
+        logger.info(
+            "Autonomous background loop disabled"
+        )
+
+    yield
+
+    # --------------------------------------------------------
+    # Shutdown
+    # --------------------------------------------------------
+
+    if autonomy_task is not None:
+
+        autonomy_task.cancel()
+
+        try:
+
+            await autonomy_task
+
+        except asyncio.CancelledError:
+
+            logger.info(
+                "Echo autonomy task stopped"
+            )
+
+        autonomy_task = None
+
+    logger.info(
+        "Echo API shutdown complete"
     )
 
-    reply = ""
-    for item in reversed(updated_history):
-        if item.get("role") == "assistant":
-            reply = item.get("content", "")
-            break
 
-    if not reply:
-        raise HTTPException(status_code=500, detail="Echo produced an empty response.")
+# ============================================================
+# FASTAPI APPLICATION
+# ============================================================
+
+app = FastAPI(
+
+    title="Echo API",
+
+    description=(
+        "Persistent Echo conversation, memory, "
+        "experience layers, and autonomy API."
+    ),
+
+    version="1.0.0",
+
+    lifespan=lifespan
+)
+
+
+# ============================================================
+# CORS MIDDLEWARE
+# ============================================================
+
+app.add_middleware(
+
+    CORSMiddleware,
+
+    allow_origins=CORS_ORIGINS,
+
+    allow_credentials=True,
+
+    allow_methods=[
+        "GET",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+        "OPTIONS"
+    ],
+
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "x-api-key"
+    ]
+)
+
+
+# ============================================================
+# ROOT
+# ============================================================
+
+@app.get("/")
+async def root():
 
     return {
-        "response": reply,
-        "reply": reply,
-        "conversation_id": active_conv_id,
+
+        "service": "Echo API",
+
+        "status": "running",
+
+        "version": "1.0.0",
+
+        "identity": DEFAULT_IDENTITY
     }
 
 
-@app.get("/api/echo/conversations/{conversation_id}")
-def get_conversation(
-    conversation_id: str,
-    limit: int = Query(default=50, ge=1, le=200),
-    authorization: Optional[str] = Header(default=None),
-    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+# ============================================================
+# HEALTH
+# ============================================================
+
+@app.get("/api/echo/health")
+async def health():
+
+    return {
+
+        "status": "online",
+
+        "service": "Echo",
+
+        "timestamp": time.time(),
+
+        "identity": DEFAULT_IDENTITY,
+
+        "model": runtime.MODEL_NAME
+    }
+
+
+# ============================================================
+# CAPABILITIES
+# ============================================================
+
+@app.get("/api/echo/capabilities")
+async def capabilities(
+    _: Any = Depends(authenticate)
 ):
-    authenticate(authorization=authorization, x_api_key=x_api_key)
+
+    """
+    Reports the actual status of individual subsystems.
+
+    This avoids treating an online API as proof that
+    every memory or autonomy component is operational.
+    """
+
     try:
-        with echo_runtime_export.keeper_connect() as conn:
-            cursor = conn.cursor()
-            rows = cursor.execute(
-                """
-                SELECT message_id, sequence_number, role, content, created_at_utc
-                FROM messages
-                WHERE conversation_id = ?
-                ORDER BY sequence_number ASC
-                LIMIT ?
-                """,
-                (conversation_id, limit),
-            ).fetchall()
 
-            messages = [
-                {
-                    "message_id": r[0],
-                    "sequence_number": r[1],
-                    "role": r[2],
-                    "content": r[3],
-                    "created_at_utc": r[4],
-                }
-                for r in rows
-            ]
+        runtime_status = runtime.echo_runtime_status()
 
-            return {
-                "conversation_id": conversation_id,
-                "messages": messages,
+    except Exception as exc:
+
+        logger.exception(
+            "Runtime status failed"
+        )
+
+        runtime_status = {
+            "error": str(exc)
+        }
+
+    try:
+
+        autonomy_status = autonomy.autonomy_status()
+
+    except Exception as exc:
+
+        logger.exception(
+            "Autonomy status failed"
+        )
+
+        autonomy_status = {
+            "error": str(exc)
+        }
+
+    layer_status = None
+
+    if echo_layers is not None:
+
+        try:
+
+            layer_status = echo_layers.get_layer_status(
+                DEFAULT_IDENTITY
+            )
+
+        except Exception as exc:
+
+            layer_status = {
+                "error": str(exc)
             }
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Keeper history lookup error: {str(e)}",
-        )
+
+    return {
+
+        "identity": DEFAULT_IDENTITY,
+
+        "api": {
+            "available": True
+        },
+
+        "runtime": runtime_status,
+
+        "autonomy": autonomy_status,
+
+        "experience_layers": layer_status,
+
+        "authentication": {
+            "enabled": bool(API_KEY)
+        },
+
+        "cors": {
+            "allowed_origins": CORS_ORIGINS
+        },
+
+        "timestamp": time.time()
+    }
 
 
-@app.post("/api/echo/memory/search")
-def memory_search(
-    request: MemorySearchRequest,
-    authorization: Optional[str] = Header(default=None),
-    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+# ============================================================
+# MESSAGE
+# ============================================================
+
+@app.post("/api/echo/message")
+async def send_message(
+    request: EchoMessageRequest,
+    _: Any = Depends(authenticate)
 ):
-    authenticate(authorization=authorization, x_api_key=x_api_key)
-    try:
-        matches = echo_runtime_export.keeper_search_conversations(
-            query=request.query,
-            limit=request.limit,
-        )
-        return {"matches": matches}
-    except Exception as e:
+
+    """
+    Receives a user message and returns Echo's response.
+    """
+
+    message = request.message.strip()
+
+    if not message:
+
         raise HTTPException(
-            status_code=500,
-            detail=f"Keeper memory search error: {str(e)}",
+            status_code=400,
+            detail="Message cannot be empty"
         )
 
+    conversation_id = (
+        request.conversation_id
+        or str(uuid.uuid4())
+    )
+
+    try:
+
+        result = await asyncio.to_thread(
+
+            runtime.echo_respond_keeper_live,
+
+            message,
+
+            conversation_id,
+
+            request.history,
+
+            request.identity
+        )
+
+    except Exception as exc:
+
+        logger.exception(
+            "Message processing failed"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(exc)
+        )
+
+    if not result.get("success"):
+
+        raise HTTPException(
+            status_code=503,
+            detail=result.get(
+                "error",
+                "Echo could not generate a response"
+            )
+        )
+
+    return result
+
+
+# ============================================================
+# CONVERSATION RETRIEVAL
+# ============================================================
+
+@app.get(
+    "/api/echo/conversations/{conversation_id}"
+)
+async def get_conversation(
+    conversation_id: str,
+    limit: int = Query(
+        default=100,
+        ge=1,
+        le=500
+    ),
+    _: Any = Depends(authenticate)
+):
+
+    try:
+
+        messages = await asyncio.to_thread(
+
+            runtime.keeper_get_conversation,
+
+            conversation_id,
+
+            limit
+        )
+
+    except Exception as exc:
+
+        logger.exception(
+            "Conversation retrieval failed"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(exc)
+        )
+
+    return {
+
+        "conversation_id": conversation_id,
+
+        "messages": messages,
+
+        "count": len(messages)
+    }
+
+
+# ============================================================
+# MEMORY SEARCH
+# ============================================================
+
+@app.get("/api/echo/memory/search")
+async def search_memory(
+
+    query: str = Query(
+        ...,
+        min_length=1,
+        max_length=5000
+    ),
+
+    limit: int = Query(
+        default=10,
+        ge=1,
+        le=100
+    ),
+
+    _: Any = Depends(authenticate)
+):
+
+    """
+    Searches all three memory systems.
+
+    Keeper
+    Stage 8
+    Stage 11
+    """
+
+    try:
+
+        keeper_results = await asyncio.to_thread(
+
+            runtime.keeper_search_conversations,
+
+            query,
+
+            limit
+        )
+
+    except Exception as exc:
+
+        logger.exception(
+            "Keeper search failed"
+        )
+
+        keeper_results = []
+
+    try:
+
+        stage8_results = await asyncio.to_thread(
+
+            runtime.stage8_search,
+
+            query,
+
+            limit
+        )
+
+    except Exception as exc:
+
+        logger.exception(
+            "Stage 8 search failed"
+        )
+
+        stage8_results = []
+
+    try:
+
+        stage11_results = await asyncio.to_thread(
+
+            runtime.stage11_retrieve_memory,
+
+            query,
+
+            limit
+        )
+
+    except Exception as exc:
+
+        logger.exception(
+            "Stage 11 search failed"
+        )
+
+        stage11_results = []
+
+    return {
+
+        "query": query,
+
+        "keeper": keeper_results,
+
+        "stage8": stage8_results,
+
+        "stage11": stage11_results,
+
+        "total_results": (
+            len(keeper_results)
+            + len(stage8_results)
+            + len(stage11_results)
+        )
+    }
+
+
+# ============================================================
+# JOURNAL
+# ============================================================
 
 @app.get("/api/echo/journal/recent")
-def get_recent_journals(
-    authorization: Optional[str] = Header(default=None),
-    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
-):
-    authenticate(authorization=authorization, x_api_key=x_api_key)
-    conn = sqlite3.connect(os.environ.get("KEEPER_DATABASE", "echo_keeper_snapshot.sqlite"))
-    cur = conn.cursor()
-    cur.execute("SELECT entry_id, identity_id, title, content, created_at_utc FROM echo_journal_entries ORDER BY created_at_utc DESC LIMIT 20")
-    rows = cur.fetchall()
-    conn.close()
-    return [{"id": r[0], "identity_id": r[1], "title": r[2], "content": r[3], "timestamp": r[4]} for r in rows]
+async def recent_journal_entries(
 
+    limit: int = Query(
+        default=20,
+        ge=1,
+        le=100
+    ),
+
+    identity: Optional[str] = None,
+
+    _: Any = Depends(authenticate)
+):
+
+    try:
+
+        entries = await asyncio.to_thread(
+
+            autonomy.get_recent_journal_entries,
+
+            limit,
+
+            identity
+        )
+
+    except Exception as exc:
+
+        logger.exception(
+            "Journal retrieval failed"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(exc)
+        )
+
+    return {
+
+        "entries": entries,
+
+        "count": len(entries)
+    }
+
+
+# ============================================================
+# PENDING AUTONOMOUS INITIATIONS
+# ============================================================
 
 @app.get("/api/echo/initiations/pending")
-def get_pending_initiations(
-    authorization: Optional[str] = Header(default=None),
-    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+async def pending_initiations(
+    _: Any = Depends(authenticate)
 ):
-    authenticate(authorization=authorization, x_api_key=x_api_key)
-    conn = sqlite3.connect(os.environ.get("KEEPER_DATABASE", "echo_keeper_snapshot.sqlite"))
-    cur = conn.cursor()
-    cur.execute("SELECT id, content, created_at_utc FROM echo_initiated_messages WHERE delivered_to_client = 0 ORDER BY created_at_utc ASC LIMIT 1")
-    row = cur.fetchone()
-    if row:
-        cur.execute("UPDATE echo_initiated_messages SET delivered_to_client = 1 WHERE id = ?", (row[0],))
-        conn.commit()
-    conn.close()
-    if row:
-        return {"id": row[0], "content": row[1], "timestamp": row[2]}
-    return {"message": None}
 
+    """
+    Retrieves one pending autonomous message.
+
+    Marks it delivered after successful retrieval.
+    """
+
+    try:
+
+        pending = await asyncio.to_thread(
+            autonomy.get_pending_initiated_message
+        )
+
+        if not pending:
+
+            return {
+                "message": None
+            }
+
+        delivered = await asyncio.to_thread(
+
+            autonomy.mark_initiated_message_delivered,
+
+            pending["id"]
+        )
+
+        if not delivered:
+
+            return {
+                "message": None
+            }
+
+        return {
+
+            "message": {
+
+                "id": pending["id"],
+
+                "content": pending["content"],
+
+                "reason": pending.get("reason"),
+
+                "timestamp": pending["created_at_utc"]
+            }
+        }
+
+    except Exception as exc:
+
+        logger.exception(
+            "Pending initiation retrieval failed"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(exc)
+        )
+
+
+# ============================================================
+# EXPERIENCE LAYERS
+# ============================================================
+
+if echo_layers is not None:
+
+    try:
+
+        app.include_router(
+            echo_layers.make_router(authenticate)
+        )
+
+        logger.info(
+            "Echo experience-layer routes registered"
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Could not register experience-layer routes"
+        )
+
+
+# ============================================================
+# AUTONOMY STATUS
+# ============================================================
+
+@app.get("/api/echo/autonomy/status")
+async def get_autonomy_status(
+    _: Any = Depends(authenticate)
+):
+
+    return autonomy.autonomy_status()
+
+
+# ============================================================
+# STARTUP ENTRY POINT
+# ============================================================
 
 if __name__ == "__main__":
+
     import uvicorn
-    port = int(os.environ.get("PORT", 10000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+
+    uvicorn.run(
+
+        app,
+
+        host="0.0.0.0",
+
+        port=PORT
+    )
