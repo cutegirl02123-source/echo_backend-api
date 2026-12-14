@@ -40,11 +40,11 @@ from pathlib import Path
 from contextlib import contextmanager
 from typing import Optional, Any
 from datetime import datetime, timezone
-
 try:
     import echo_archive_search
 except ImportError:
     echo_archive_search = None
+
 
 
 logger = logging.getLogger("echo.runtime")
