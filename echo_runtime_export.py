@@ -162,146 +162,93 @@ def keeper_connection():
 def keeper_initialize():
 
     """
-    Initializes Keeper without destroying existing data.
+    Prepares Keeper without changing existing data.
 
-    Supports both the original runtime schema and the
-    existing Echo memory schema.
-
-    Existing conversations are preserved.
-
-    Automatically adds the missing title column when needed.
+    Echo's memory database already has its own tables, search
+    index and triggers. They are used exactly as they are.
+    Tables are only created when the database is brand new,
+    and then with the same layout as the existing memory.
     """
 
     with keeper_connection() as conn:
 
-        # ----------------------------------------------------
-        # Create conversations table if it does not exist.
-        # ----------------------------------------------------
-
         conn.execute("""
             CREATE TABLE IF NOT EXISTS conversations (
                 conversation_id TEXT PRIMARY KEY,
-                title TEXT,
-                created_at REAL,
-                updated_at REAL
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL,
+                source TEXT NOT NULL
             )
         """)
-
-        # ----------------------------------------------------
-        # Create messages table if it does not exist.
-        # ----------------------------------------------------
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS messages (
                 message_id TEXT PRIMARY KEY,
                 conversation_id TEXT NOT NULL,
+                sequence_number INTEGER NOT NULL,
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
-                created_at REAL NOT NULL
+                created_at_utc TEXT NOT NULL,
+                metadata_json TEXT,
+                FOREIGN KEY (conversation_id)
+                    REFERENCES conversations(conversation_id),
+                UNIQUE (conversation_id, sequence_number)
             )
         """)
 
-        # ----------------------------------------------------
-        # COMPATIBILITY MIGRATION
-        #
-        # Existing Echo memory databases may use:
-        #
-        # conversation_id
-        # created_at_utc
-        # updated_at_utc
-        # source
-        #
-        # instead of the newer runtime schema.
-        #
-        # Add title without replacing existing records.
-        # ----------------------------------------------------
+        # Search index: only built when it does not exist yet.
+        # An existing index already has its own triggers.
 
-        cols = [
-            row[1]
-            for row in conn.execute(
-                "PRAGMA table_info(conversations)"
-            )
-        ]
+        has_fts = conn.execute("""
+            SELECT 1
+            FROM sqlite_master
+            WHERE name = 'keeper_messages_fts'
+        """).fetchone()
 
-        if "title" not in cols:
+        if not has_fts:
 
-            conn.execute("""
-                ALTER TABLE conversations
-                ADD COLUMN title TEXT
-            """)
+            try:
 
-            logger.info(
-                "Keeper migration: added missing title column."
-            )
+                conn.execute("""
+                    CREATE VIRTUAL TABLE keeper_messages_fts
+                    USING fts5(
+                        message_id UNINDEXED,
+                        conversation_id UNINDEXED,
+                        role UNINDEXED,
+                        created_at_utc UNINDEXED,
+                        content,
+                        tokenize='unicode61'
+                    )
+                """)
 
-        conn.commit()
+                conn.execute("""
+                    CREATE TRIGGER IF NOT EXISTS keeper_messages_after_insert
+                    AFTER INSERT ON messages
+                    BEGIN
+                        INSERT INTO keeper_messages_fts
+                        (message_id, conversation_id, role,
+                         created_at_utc, content)
+                        VALUES
+                        (NEW.message_id, NEW.conversation_id, NEW.role,
+                         NEW.created_at_utc, NEW.content);
+                    END
+                """)
 
-        # ----------------------------------------------------
-        # Message lookup index.
-        # ----------------------------------------------------
+                conn.execute("""
+                    INSERT INTO keeper_messages_fts
+                    (message_id, conversation_id, role,
+                     created_at_utc, content)
+                    SELECT message_id, conversation_id, role,
+                           created_at_utc, content
+                    FROM messages
+                """)
 
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_messages_conversation
-            ON messages(conversation_id, created_at)
-        """)
+            except sqlite3.OperationalError as exc:
 
-        # ----------------------------------------------------
-        # Full-text search.
-        # ----------------------------------------------------
-
-        try:
-
-            conn.execute("""
-                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
-                USING fts5(
-                    message_id UNINDEXED,
-                    conversation_id UNINDEXED,
-                    role UNINDEXED,
-                    content
+                logger.warning(
+                    "Keeper FTS5 unavailable: %s",
+                    exc
                 )
-            """)
-
-        except sqlite3.OperationalError as exc:
-
-            logger.warning(
-                "Keeper FTS5 unavailable: %s",
-                exc
-            )
-
-        # ----------------------------------------------------
-        # Backfill FTS if existing messages are not indexed.
-        # ----------------------------------------------------
-
-        try:
-
-            conn.execute("""
-                INSERT INTO messages_fts (
-                    message_id,
-                    conversation_id,
-                    role,
-                    content
-                )
-                SELECT
-                    m.message_id,
-                    m.conversation_id,
-                    m.role,
-                    m.content
-                FROM messages m
-                WHERE NOT EXISTS (
-                    SELECT 1
-                    FROM messages_fts f
-                    WHERE f.message_id = m.message_id
-                )
-            """)
-
-        except sqlite3.OperationalError as exc:
-
-            logger.warning(
-                "Keeper FTS backfill unavailable: %s",
-                exc
-            )
-
-        conn.commit()
 
     logger.info(
         "Keeper database initialization completed."
@@ -522,8 +469,8 @@ def keeper_save_message(
     """
     Saves a conversation message.
 
-    Compatible with existing Echo databases using
-    created_at_utc and updated_at_utc.
+    Writes in the layout Echo's existing memory uses
+    (created_at_utc, sequence_number).
 
     Returns the saved message ID.
     """
@@ -576,7 +523,7 @@ def keeper_save_message(
             "updated_at": now,
             "created_at_utc": now_utc,
             "updated_at_utc": now_utc,
-            "source": "echo_runtime"
+            "source": "echo_vessel"
         }
 
         available_values = {
@@ -657,53 +604,39 @@ def keeper_save_message(
             )
 
         # ----------------------------------------------------
-        # Save the actual message.
+        # Save the actual message, in the layout Echo's
+        # memory already uses. The database's own triggers
+        # add it to the search index.
         # ----------------------------------------------------
+
+        sequence_row = conn.execute("""
+            SELECT COALESCE(MAX(sequence_number), 0) + 1
+            FROM messages
+            WHERE conversation_id = ?
+        """, (conversation_id,)).fetchone()
+
+        sequence = sequence_row[0] if sequence_row else 1
 
         conn.execute("""
             INSERT INTO messages (
                 message_id,
                 conversation_id,
+                sequence_number,
                 role,
                 content,
-                created_at
+                created_at_utc,
+                metadata_json
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (
             message_id,
             conversation_id,
+            sequence,
             role,
             content,
-            now
+            now_utc,
+            "{}"
         ))
-
-        # ----------------------------------------------------
-        # Update full-text search.
-        # ----------------------------------------------------
-
-        try:
-
-            conn.execute("""
-                INSERT INTO messages_fts (
-                    message_id,
-                    conversation_id,
-                    role,
-                    content
-                )
-                VALUES (?, ?, ?, ?)
-            """, (
-                message_id,
-                conversation_id,
-                role,
-                content
-            ))
-
-        except sqlite3.OperationalError as exc:
-
-            logger.warning(
-                "Could not update Keeper FTS: %s",
-                exc
-            )
 
     return message_id
 
@@ -719,15 +652,17 @@ def keeper_get_conversation(
             SELECT
                 message_id,
                 conversation_id,
+                sequence_number,
                 role,
                 content,
-                created_at
+                created_at_utc,
+                created_at_utc AS created_at
 
             FROM messages
 
             WHERE conversation_id = ?
 
-            ORDER BY created_at DESC
+            ORDER BY sequence_number DESC
 
             LIMIT ?
         """, (
@@ -783,11 +718,11 @@ def keeper_search_conversations(
                     conversation_id,
                     role,
                     content,
-                    bm25(messages_fts) AS score
+                    bm25(keeper_messages_fts) AS score
 
-                FROM messages_fts
+                FROM keeper_messages_fts
 
-                WHERE messages_fts MATCH ?
+                WHERE keeper_messages_fts MATCH ?
             """
 
             params = [fts_query]
@@ -805,7 +740,7 @@ def keeper_search_conversations(
                 LIMIT ?
             """
 
-            params.append(int(limit))
+            params.append(int(limit) * 3)
 
             rows = conn.execute(
                 sql,
@@ -846,7 +781,7 @@ def keeper_search_conversations(
                     conversation_id,
                     role,
                     content,
-                    created_at
+                    created_at_utc
 
                 FROM messages
 
@@ -864,7 +799,7 @@ def keeper_search_conversations(
                 params.append(conversation_id)
 
             sql += """
-                ORDER BY created_at DESC
+                ORDER BY created_at_utc DESC
                 LIMIT ?
             """
 
@@ -880,7 +815,24 @@ def keeper_search_conversations(
                 for row in rows
             ]
 
-    return results
+    # The search index can hold the same message more than once.
+
+    unique = []
+
+    seen_ids = set()
+
+    for item in results:
+
+        key = item.get("message_id")
+
+        if key in seen_ids:
+            continue
+
+        seen_ids.add(key)
+
+        unique.append(item)
+
+    return unique[:int(limit)]
 
 
 # ============================================================
@@ -1344,10 +1296,12 @@ def echo_build_memory_context_v2(
 
     try:
 
+        # Search every conversation, not only the current one,
+        # so Echo can recall what was said elsewhere.
+
         keeper_results = keeper_search_conversations(
             query,
-            limit=limit,
-            conversation_id=conversation_id
+            limit=limit
         )
 
         for item in keeper_results:
@@ -1577,10 +1531,22 @@ def echo_generate_reply(
 
         try:
 
-            layer_context = echo_layers.before_message(
-                identity,
-                message
-            )
+            if hasattr(echo_layers, "before_message"):
+
+                layer_context = echo_layers.before_message(
+                    identity,
+                    message
+                )
+
+            else:
+
+                echo_layers.observe_turn(
+                    message,
+                    memory_context,
+                    MEMORY_CONTEXT_LIMIT
+                )
+
+                layer_context = echo_layers.build_context()
 
         except Exception:
 
@@ -1646,7 +1612,7 @@ def echo_generate_reply(
             "Groq returned an empty response"
         )
 
-    if echo_layers is not None:
+    if echo_layers is not None and hasattr(echo_layers, "after_reply"):
 
         try:
 
@@ -1701,6 +1667,22 @@ def echo_respond_keeper_live(
         }
 
     try:
+
+        # When the caller sends no history, continue from the
+        # messages already saved for this conversation.
+
+        if not history:
+
+            history = [
+                {
+                    "role": item["role"],
+                    "content": item["content"]
+                }
+                for item in keeper_get_conversation(
+                    conversation_id,
+                    limit=MAX_HISTORY_MESSAGES
+                )
+            ]
 
         keeper_save_message(
             conversation_id,
@@ -1781,9 +1763,17 @@ def echo_runtime_status():
 
         try:
 
-            layer_status = echo_layers.get_layer_status(
-                DEFAULT_IDENTITY
-            )
+            if hasattr(echo_layers, "get_layer_status"):
+
+                layer_status = echo_layers.get_layer_status(
+                    DEFAULT_IDENTITY
+                )
+
+            else:
+
+                layer_status = {
+                    "active_layers": echo_layers.active_layers()
+                }
 
         except Exception as exc:
 
