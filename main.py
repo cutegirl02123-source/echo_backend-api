@@ -42,6 +42,7 @@ import uuid
 import time
 import asyncio
 import logging
+import echo_layers
 
 from contextlib import asynccontextmanager
 from typing import Optional, Any
@@ -421,7 +422,17 @@ async def health():
 
         "model": runtime.MODEL_NAME
     }
-
+    
+@app.get("/api/echo/health")
+async def health_check():
+           layers = []
+           if hasattr(echo_layers, "active_layers"):
+           layers = echo_layers.active_layers()
+    return {
+        "status": "online",
+        "service": "Echo API",
+        "active_layers": layers
+    }
 
 # ============================================================
 # CAPABILITIES
