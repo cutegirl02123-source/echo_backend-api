@@ -39,6 +39,7 @@ import logging
 from pathlib import Path
 from contextlib import contextmanager
 from typing import Optional, Any
+from datetime import datetime, timezone
 
 
 logger = logging.getLogger("echo.runtime")
@@ -154,15 +155,28 @@ def keeper_connection():
         conn.close()
 
 
+# ============================================================
+# KEEPER DATABASE INITIALIZATION
+# ============================================================
+
 def keeper_initialize():
 
     """
-    Creates the base Keeper tables if they do not exist.
+    Initializes Keeper without destroying existing data.
 
-    Existing tables are not dropped or replaced.
+    Supports both the original runtime schema and the
+    existing Echo memory schema.
+
+    Existing conversations are preserved.
+
+    Automatically adds the missing title column when needed.
     """
 
     with keeper_connection() as conn:
+
+        # ----------------------------------------------------
+        # Create conversations table if it does not exist.
+        # ----------------------------------------------------
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS conversations (
@@ -172,6 +186,10 @@ def keeper_initialize():
                 updated_at REAL
             )
         """)
+
+        # ----------------------------------------------------
+        # Create messages table if it does not exist.
+        # ----------------------------------------------------
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS messages (
@@ -183,10 +201,53 @@ def keeper_initialize():
             )
         """)
 
+        # ----------------------------------------------------
+        # COMPATIBILITY MIGRATION
+        #
+        # Existing Echo memory databases may use:
+        #
+        # conversation_id
+        # created_at_utc
+        # updated_at_utc
+        # source
+        #
+        # instead of the newer runtime schema.
+        #
+        # Add title without replacing existing records.
+        # ----------------------------------------------------
+
+        cols = [
+            row[1]
+            for row in conn.execute(
+                "PRAGMA table_info(conversations)"
+            )
+        ]
+
+        if "title" not in cols:
+
+            conn.execute("""
+                ALTER TABLE conversations
+                ADD COLUMN title TEXT
+            """)
+
+            logger.info(
+                "Keeper migration: added missing title column."
+            )
+
+        conn.commit()
+
+        # ----------------------------------------------------
+        # Message lookup index.
+        # ----------------------------------------------------
+
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_messages_conversation
             ON messages(conversation_id, created_at)
         """)
+
+        # ----------------------------------------------------
+        # Full-text search.
+        # ----------------------------------------------------
 
         try:
 
@@ -206,6 +267,45 @@ def keeper_initialize():
                 "Keeper FTS5 unavailable: %s",
                 exc
             )
+
+        # ----------------------------------------------------
+        # Backfill FTS if existing messages are not indexed.
+        # ----------------------------------------------------
+
+        try:
+
+            conn.execute("""
+                INSERT INTO messages_fts (
+                    message_id,
+                    conversation_id,
+                    role,
+                    content
+                )
+                SELECT
+                    m.message_id,
+                    m.conversation_id,
+                    m.role,
+                    m.content
+                FROM messages m
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM messages_fts f
+                    WHERE f.message_id = m.message_id
+                )
+            """)
+
+        except sqlite3.OperationalError as exc:
+
+            logger.warning(
+                "Keeper FTS backfill unavailable: %s",
+                exc
+            )
+
+        conn.commit()
+
+    logger.info(
+        "Keeper database initialization completed."
+    )
 
 
 # ============================================================
@@ -422,6 +522,9 @@ def keeper_save_message(
     """
     Saves a conversation message.
 
+    Compatible with existing Echo databases using
+    created_at_utc and updated_at_utc.
+
     Returns the saved message ID.
     """
 
@@ -438,31 +541,124 @@ def keeper_save_message(
 
     now = time.time()
 
+    now_utc = datetime.now(
+        timezone.utc
+    ).isoformat()
+
     with keeper_connection() as conn:
 
-        conn.execute("""
-            INSERT OR IGNORE INTO conversations (
-                conversation_id,
-                title,
-                created_at,
-                updated_at
-            )
-            VALUES (?, ?, ?, ?)
-        """, (
-            conversation_id,
-            title or "Echo Conversation",
-            now,
-            now
-        ))
+        # ----------------------------------------------------
+        # Inspect the actual existing conversation schema.
+        # ----------------------------------------------------
 
-        conn.execute("""
-            UPDATE conversations
-            SET updated_at = ?
-            WHERE conversation_id = ?
-        """, (
-            now,
-            conversation_id
-        ))
+        columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(conversations)"
+            ).fetchall()
+        }
+
+        if "conversation_id" not in columns:
+
+            raise RuntimeError(
+                "Keeper conversations table is missing "
+                "conversation_id."
+            )
+
+        # ----------------------------------------------------
+        # Build an insert using only columns that exist.
+        # ----------------------------------------------------
+
+        insert_values = {
+            "conversation_id": conversation_id,
+            "title": title or "Echo Conversation",
+            "created_at": now,
+            "updated_at": now,
+            "created_at_utc": now_utc,
+            "updated_at_utc": now_utc,
+            "source": "echo_runtime"
+        }
+
+        available_values = {
+            key: value
+            for key, value in insert_values.items()
+            if key in columns
+        }
+
+        insert_columns = list(
+            available_values.keys()
+        )
+
+        placeholders = ", ".join(
+            "?"
+            for _ in insert_columns
+        )
+
+        column_sql = ", ".join(
+            '"' + column.replace('"', '""') + '"'
+            for column in insert_columns
+        )
+
+        values = [
+            available_values[column]
+            for column in insert_columns
+        ]
+
+        conn.execute(
+            f"""
+                INSERT OR IGNORE INTO conversations (
+                    {column_sql}
+                )
+                VALUES ({placeholders})
+            """,
+            values
+        )
+
+        # ----------------------------------------------------
+        # Update whichever timestamp columns exist.
+        # ----------------------------------------------------
+
+        timestamp_updates = {}
+
+        if "updated_at" in columns:
+
+            timestamp_updates["updated_at"] = now
+
+        if "updated_at_utc" in columns:
+
+            timestamp_updates["updated_at_utc"] = now_utc
+
+        if "title" in columns and title:
+
+            timestamp_updates["title"] = title
+
+        if timestamp_updates:
+
+            assignments = ", ".join(
+                '"' + column.replace('"', '""') + '" = ?'
+                for column in timestamp_updates
+            )
+
+            update_values = list(
+                timestamp_updates.values()
+            )
+
+            update_values.append(
+                conversation_id
+            )
+
+            conn.execute(
+                f"""
+                    UPDATE conversations
+                    SET {assignments}
+                    WHERE conversation_id = ?
+                """,
+                update_values
+            )
+
+        # ----------------------------------------------------
+        # Save the actual message.
+        # ----------------------------------------------------
 
         conn.execute("""
             INSERT INTO messages (
@@ -480,6 +676,10 @@ def keeper_save_message(
             content,
             now
         ))
+
+        # ----------------------------------------------------
+        # Update full-text search.
+        # ----------------------------------------------------
 
         try:
 
@@ -1095,6 +1295,9 @@ def echo_build_memory_context_v2(
             return
 
         if unique_key and unique_key in seen:
+            return
+
+        if remaining <= 0:
             return
 
         block = (
