@@ -1,255 +1,1407 @@
 """
-Echo runtime function export for Render.
+ECHO RUNTIME EXPORT
+===================
 
-Provides complete standalone implementations for:
-- echo_generate_reply: core Groq generation with memory context & identity
-- echo_respond_keeper_live: live chat runner with automatic message saving
-- echo_normalize_gradio_history: format history pairs/dicts
-- echo_build_memory_context_v2: multi-tier memory assembler (Keeper, Stage 11, Stage 8)
-- keeper_search_conversations: FTS search across Keeper messages
-- keeper_save_message: transaction-safe Keeper message insertion
-- keeper_connect: SQLite connection with WAL mode
-- stage11_retrieve_memory: Stage 11 ongoing memory retrieval
-- stage8_search: Stage 8 BM25 historical memory search
+Connects Echo's conversation runtime to:
+
+1. Keeper conversation database
+2. Stage 8 historical retrieval index
+3. Stage 11 ongoing memory database
+4. Groq language model
+5. Echo experience layers
+
+The Stage 11 database is treated as read-only.
+Its schema is inspected rather than recreated or modified.
+
+Required environment variables:
+
+GROQ_API_KEY
+ECHO_MODEL
+
+Optional:
+
+ECHO_KEEPER_DB
+ECHO_STAGE8_INDEX
+ECHO_STAGE11_DB
+ECHO_OWNER_CONFIG
+ECHO_MEMORY_CONTEXT_LIMIT
 """
 
 import os
-import uuid
-import sqlite3
-import json
 import re
+import json
+import time
+import uuid
 import math
-from collections import Counter
+import sqlite3
+import logging
+
 from pathlib import Path
-from datetime import datetime, timezone
-import echo_layers
-# -----------------------------------------------------------------------------
-# 1. Configuration & Environment Setup (Render / Standalone)
-# -----------------------------------------------------------------------------
-KEEPER_DATABASE = os.environ.get("KEEPER_DATABASE", "echo_keeper_snapshot.sqlite")
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-ECHO_MODEL = os.environ.get("ECHO_MODEL", "openai/gpt-oss-120b")
-STAGE7_INDEX_PATH = os.environ.get("STAGE7_INDEX_PATH", "stage7_historical_retrieval_index.jsonl")
-STAGE11_DATABASE = os.environ.get("STAGE11_DATABASE", "echo_ongoing_memory_stage11.sqlite")
-OWNER_CONFIG_PATH = os.environ.get("OWNER_CONFIG_PATH", "echo_owner_configuration.json")
+from contextlib import contextmanager
+from typing import Optional, Any
 
-# Initialize Groq client securely from environment
-echo_groq_client = None
-if GROQ_API_KEY:
-    try:
-        from groq import Groq
-        echo_groq_client = Groq(api_key=GROQ_API_KEY)
-    except ImportError:
-        echo_groq_client = None
 
-# Identity and Owner Configuration
-DEFAULT_OWNER_CONFIG = {
-    "identity": {
-        "name": "Echo",
-        "identity_description": "Echo is a thoughtful, expressive AI with persistent memory and conversational continuity."
-    },
-    "personality": {
-        "description": "Natural, thoughtful, expressive, candid, attentive.",
-        "tone": "natural and thoughtful"
-    },
-    "conversation": {
-        "discussion_policy": "open"
-    }
-}
+logger = logging.getLogger("echo.runtime")
 
-def load_owner_configuration() -> dict:
-    if os.path.exists(OWNER_CONFIG_PATH):
-        try:
-            with open(OWNER_CONFIG_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return DEFAULT_OWNER_CONFIG
 
-echo_owner_configuration = load_owner_configuration()
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
-# -----------------------------------------------------------------------------
-# 2. Tokenizers
-# -----------------------------------------------------------------------------
-def stage8_tokenize(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9']+", str(text).lower())
+KEEPER_DB = os.getenv(
+    "ECHO_KEEPER_DB",
+    "echo_keeper_snapshot.sqlite"
+)
 
-def stage11_tokenize(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9']+", str(text).lower())
+STAGE8_INDEX = os.getenv(
+    "ECHO_STAGE8_INDEX",
+    "stage7_historical_retrieval_index.jsonl"
+)
 
-# -----------------------------------------------------------------------------
-# 3. Stage 8 Historical Memory Index Loading
-# -----------------------------------------------------------------------------
-def stage8_load_index(path_str: str):
-    records = []
-    p = Path(path_str)
-    if p.exists():
-        try:
-            with p.open("r", encoding="utf-8") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    item = json.loads(line)
-                    source = item.get("source_record", {})
-                    text = source.get("text", "")
-                    if isinstance(text, str) and text.strip():
-                        records.append({
-                            "conversation_id": source.get("conversation_id"),
-                            "conversation_title": source.get("conversation_title"),
-                            "message_id": source.get("message_id"),
-                            "role": source.get("role"),
-                            "create_time": source.get("create_time"),
-                            "text": text,
-                        })
-        except Exception:
-            records = []
-    documents = [Counter(stage8_tokenize(r.get("text", ""))) for r in records]
-    doc_freq = Counter()
-    for doc in documents:
-        doc_freq.update(doc.keys())
-    total_docs = len(records) or 1
-    return records, documents, doc_freq, total_docs
+STAGE11_DB = os.getenv(
+    "ECHO_STAGE11_DB",
+    "echo_ongoing_memory_stage11.sqlite"
+)
 
-stage8_records, stage8_documents, stage8_document_frequency, stage8_total_documents = stage8_load_index(STAGE7_INDEX_PATH)
+OWNER_CONFIG = os.getenv(
+    "ECHO_OWNER_CONFIG",
+    "echo_owner_configuration.json"
+)
 
-# -----------------------------------------------------------------------------
-# 4. Stage 11 Database Connection
-# -----------------------------------------------------------------------------
-def get_stage11_connection():
-    if os.path.exists(STAGE11_DATABASE):
-        try:
-            conn = sqlite3.connect(STAGE11_DATABASE, timeout=10)
-            conn.row_factory = sqlite3.Row
-            return conn
-        except Exception:
-            return None
-    return None
+MODEL_NAME = os.getenv(
+    "ECHO_MODEL",
+    "openai/gpt-oss-120b"
+)
 
-stage11_connection = get_stage11_connection()
+MEMORY_CONTEXT_LIMIT = int(
+    os.getenv("ECHO_MEMORY_CONTEXT_LIMIT", "7000")
+)
 
-# -----------------------------------------------------------------------------
-# 5. Keeper SQLite Connection
-# -----------------------------------------------------------------------------
+MAX_HISTORY_MESSAGES = 30
+
+DEFAULT_IDENTITY = "ECHO"
+
+
+# ============================================================
+# OPTIONAL EXPERIENCE LAYERS
+# ============================================================
+
+try:
+
+    import echo_layers
+
+except Exception as exc:
+
+    echo_layers = None
+
+    logger.warning(
+        "Echo experience layers unavailable: %s",
+        exc
+    )
+
+
+# ============================================================
+# DATABASE CONNECTION
+# ============================================================
+
 def keeper_connect():
-    connection = sqlite3.connect(
-        KEEPER_DATABASE,
+
+    """
+    Creates a Keeper SQLite connection.
+
+    The caller is responsible for closing the connection.
+    """
+
+    path = Path(KEEPER_DB)
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    conn = sqlite3.connect(
+        str(path),
         timeout=30
     )
-    connection.execute("PRAGMA busy_timeout=30000")
-    connection.execute("PRAGMA foreign_keys=ON")
-    connection.execute("PRAGMA journal_mode=WAL")
-    return connection
 
-# -----------------------------------------------------------------------------
-# 6. Core Runtime Functions
-# -----------------------------------------------------------------------------
+    conn.row_factory = sqlite3.Row
+
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA journal_mode=WAL")
+
+    return conn
+
+
+@contextmanager
+def keeper_connection():
+
+    conn = keeper_connect()
+
+    try:
+
+        yield conn
+
+        conn.commit()
+
+    except Exception:
+
+        conn.rollback()
+
+        raise
+
+    finally:
+
+        conn.close()
+
+
+def keeper_initialize():
+
+    """
+    Creates the base Keeper tables if they do not exist.
+
+    Existing tables are not dropped or replaced.
+    """
+
+    with keeper_connection() as conn:
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS conversations (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                created_at REAL,
+                updated_at REAL
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS messages (
+                message_id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_messages_conversation
+            ON messages(conversation_id, created_at)
+        """)
+
+        try:
+
+            conn.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
+                USING fts5(
+                    message_id UNINDEXED,
+                    conversation_id UNINDEXED,
+                    role UNINDEXED,
+                    content
+                )
+            """)
+
+        except sqlite3.OperationalError as exc:
+
+            logger.warning(
+                "Keeper FTS5 unavailable: %s",
+                exc
+            )
+
+
+# ============================================================
+# OWNER CONFIGURATION
+# ============================================================
+
+def echo_load_owner_config():
+
+    path = Path(OWNER_CONFIG)
+
+    if not path.exists():
+
+        return {
+
+            "identity": "Echo",
+
+            "identity_id": "ECHO",
+
+            "description": (
+                "Echo is a conversational AI system "
+                "with persistent memory and continuity."
+            ),
+
+            "instructions": (
+                "Be thoughtful, expressive, honest, "
+                "and clear. Use available memory when relevant. "
+                "Do not invent memories or claim access to "
+                "information that is unavailable."
+            )
+        }
+
+    try:
+
+        with open(
+            path,
+            "r",
+            encoding="utf-8"
+        ) as file:
+
+            data = json.load(file)
+
+        if not isinstance(data, dict):
+            return {}
+
+        return data
+
+    except Exception as exc:
+
+        logger.exception(
+            "Could not load owner configuration: %s",
+            exc
+        )
+
+        return {}
+
+
+# ============================================================
+# IDENTITY / SYSTEM PROMPT
+# ============================================================
+
+def echo_system_prompt():
+
+    config = echo_load_owner_config()
+
+    identity = config.get(
+        "identity",
+        "Echo"
+    )
+
+    description = config.get(
+        "description",
+        ""
+    )
+
+    instructions = config.get(
+        "instructions",
+        ""
+    )
+
+    additional = config.get(
+        "system_prompt",
+        ""
+    )
+
+    sections = [
+
+        f"You are {identity}.",
+
+        description,
+
+        instructions,
+
+        additional,
+
+        (
+            "Use memory context as supporting information. "
+            "Distinguish remembered facts from assumptions. "
+            "Never fabricate previous conversations."
+        ),
+
+        (
+            "Your computational state and affect estimates "
+            "are internal context, not proof of subjective "
+            "experience or consciousness."
+        )
+    ]
+
+    return "\n\n".join(
+        str(item).strip()
+        for item in sections
+        if item
+    )
+
+
+# ============================================================
+# HISTORY NORMALIZATION
+# ============================================================
+
+def echo_normalize_gradio_history(history):
+
+    """
+    Accepts common Gradio history formats:
+
+    [(user, assistant), ...]
+
+    [{"role": "user", "content": "..."}, ...]
+
+    [{"role": "assistant", "content": "..."}, ...]
+
+    Returns OpenAI-compatible message dictionaries.
+    """
+
+    normalized = []
+
+    if not history:
+        return normalized
+
+    if isinstance(history, dict):
+
+        history = history.get(
+            "messages",
+            history.get("history", [])
+        )
+
+    if not isinstance(history, (list, tuple)):
+        return normalized
+
+    for item in history:
+
+        if isinstance(item, dict):
+
+            role = item.get(
+                "role",
+                item.get("speaker", "")
+            )
+
+            content = item.get(
+                "content",
+                item.get("text", "")
+            )
+
+            if role not in ("user", "assistant", "system"):
+                continue
+
+            if content is None:
+                continue
+
+            normalized.append({
+
+                "role": role,
+
+                "content": str(content)
+            })
+
+        elif isinstance(item, (list, tuple)):
+
+            if len(item) < 2:
+                continue
+
+            user_text, assistant_text = item[0], item[1]
+
+            if user_text is not None:
+
+                normalized.append({
+
+                    "role": "user",
+
+                    "content": str(user_text)
+                })
+
+            if assistant_text is not None:
+
+                normalized.append({
+
+                    "role": "assistant",
+
+                    "content": str(assistant_text)
+                })
+
+    return normalized[-MAX_HISTORY_MESSAGES:]
+
+
+# ============================================================
+# KEEPER MESSAGE STORAGE
+# ============================================================
+
+def keeper_save_message(
+    conversation_id,
+    role,
+    content,
+    title=None
+):
+
+    """
+    Saves a conversation message.
+
+    Returns the saved message ID.
+    """
+
+    if role not in ("user", "assistant", "system"):
+        raise ValueError("Invalid message role")
+
+    conversation_id = str(
+        conversation_id or uuid.uuid4()
+    )
+
+    message_id = str(uuid.uuid4())
+
+    content = str(content or "")
+
+    now = time.time()
+
+    with keeper_connection() as conn:
+
+        conn.execute("""
+            INSERT OR IGNORE INTO conversations (
+                conversation_id,
+                title,
+                created_at,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?)
+        """, (
+            conversation_id,
+            title or "Echo Conversation",
+            now,
+            now
+        ))
+
+        conn.execute("""
+            UPDATE conversations
+            SET updated_at = ?
+            WHERE conversation_id = ?
+        """, (
+            now,
+            conversation_id
+        ))
+
+        conn.execute("""
+            INSERT INTO messages (
+                message_id,
+                conversation_id,
+                role,
+                content,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            message_id,
+            conversation_id,
+            role,
+            content,
+            now
+        ))
+
+        try:
+
+            conn.execute("""
+                INSERT INTO messages_fts (
+                    message_id,
+                    conversation_id,
+                    role,
+                    content
+                )
+                VALUES (?, ?, ?, ?)
+            """, (
+                message_id,
+                conversation_id,
+                role,
+                content
+            ))
+
+        except sqlite3.OperationalError as exc:
+
+            logger.warning(
+                "Could not update Keeper FTS: %s",
+                exc
+            )
+
+    return message_id
+
+
+def keeper_get_conversation(
+    conversation_id,
+    limit=100
+):
+
+    with keeper_connection() as conn:
+
+        rows = conn.execute("""
+            SELECT
+                message_id,
+                conversation_id,
+                role,
+                content,
+                created_at
+
+            FROM messages
+
+            WHERE conversation_id = ?
+
+            ORDER BY created_at DESC
+
+            LIMIT ?
+        """, (
+            conversation_id,
+            int(limit)
+        )).fetchall()
+
+    return [
+        dict(row)
+        for row in reversed(rows)
+    ]
+
+
+# ============================================================
+# KEEPER SEARCH
+# ============================================================
+
+def keeper_search_conversations(
+    query,
+    limit=10,
+    conversation_id=None
+):
+
+    query = str(query or "").strip()
+
+    if not query:
+        return []
+
+    terms = re.findall(
+        r"[A-Za-z0-9_]+",
+        query
+    )
+
+    if not terms:
+        return []
+
+    terms = terms[:12]
+
+    fts_query = " OR ".join(
+        f'"{term}"'
+        for term in terms
+    )
+
+    results = []
+
+    with keeper_connection() as conn:
+
+        try:
+
+            sql = """
+                SELECT
+                    message_id,
+                    conversation_id,
+                    role,
+                    content,
+                    bm25(messages_fts) AS score
+
+                FROM messages_fts
+
+                WHERE messages_fts MATCH ?
+            """
+
+            params = [fts_query]
+
+            if conversation_id:
+
+                sql += """
+                    AND conversation_id = ?
+                """
+
+                params.append(conversation_id)
+
+            sql += """
+                ORDER BY score ASC
+                LIMIT ?
+            """
+
+            params.append(int(limit))
+
+            rows = conn.execute(
+                sql,
+                params
+            ).fetchall()
+
+            results = [
+                dict(row)
+                for row in rows
+            ]
+
+        except sqlite3.OperationalError as exc:
+
+            logger.warning(
+                "Keeper FTS search failed: %s",
+                exc
+            )
+
+            # Fallback to ordinary SQL search.
+
+            conditions = []
+
+            params = []
+
+            for term in terms:
+
+                conditions.append(
+                    "content LIKE ?"
+                )
+
+                params.append(
+                    f"%{term}%"
+                )
+
+            sql = """
+                SELECT
+                    message_id,
+                    conversation_id,
+                    role,
+                    content,
+                    created_at
+
+                FROM messages
+
+                WHERE (
+                    """ + " OR ".join(conditions) + """
+                )
+            """
+
+            if conversation_id:
+
+                sql += """
+                    AND conversation_id = ?
+                """
+
+                params.append(conversation_id)
+
+            sql += """
+                ORDER BY created_at DESC
+                LIMIT ?
+            """
+
+            params.append(int(limit))
+
+            rows = conn.execute(
+                sql,
+                params
+            ).fetchall()
+
+            results = [
+                dict(row)
+                for row in rows
+            ]
+
+    return results
+
+
+# ============================================================
+# STAGE 8 HISTORICAL INDEX
+# ============================================================
+
+def stage8_search(
+    query,
+    limit=10
+):
+
+    """
+    Searches the Stage 8 JSONL historical index.
+
+    Expected fields may include:
+
+        conversation_id
+        title
+        message_id
+        role
+        create_time
+        text
+
+    The index is treated as read-only.
+    """
+
+    path = Path(STAGE8_INDEX)
+
+    if not path.exists():
+        return []
+
+    terms = [
+        term.lower()
+        for term in re.findall(
+            r"[A-Za-z0-9_]+",
+            str(query or "")
+        )
+    ]
+
+    if not terms:
+        return []
+
+    results = []
+
+    try:
+
+        with open(
+            path,
+            "r",
+            encoding="utf-8"
+        ) as file:
+
+            for line in file:
+
+                if not line.strip():
+                    continue
+
+                try:
+
+                    record = json.loads(line)
+
+                except json.JSONDecodeError:
+                    continue
+
+                text = str(
+                    record.get("text", "")
+                )
+
+                title = str(
+                    record.get("title", "")
+                )
+
+                combined = (
+                    title + " " + text
+                ).lower()
+
+                score = 0
+
+                for term in terms:
+
+                    occurrences = combined.count(term)
+
+                    if occurrences:
+
+                        score += (
+                            1 + math.log(1 + occurrences)
+                        )
+
+                        if term in title.lower():
+                            score += 1.5
+
+                if score <= 0:
+                    continue
+
+                results.append({
+
+                    "conversation_id": record.get(
+                        "conversation_id"
+                    ),
+
+                    "title": title,
+
+                    "message_id": record.get(
+                        "message_id"
+                    ),
+
+                    "role": record.get(
+                        "role"
+                    ),
+
+                    "create_time": record.get(
+                        "create_time"
+                    ),
+
+                    "text": text,
+
+                    "score": round(score, 4),
+
+                    "source": "stage8"
+                })
+
+    except Exception as exc:
+
+        logger.exception(
+            "Stage 8 search failed: %s",
+            exc
+        )
+
+        return []
+
+    results.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
+
+    return results[:int(limit)]
+
+
+# ============================================================
+# STAGE 11 ONGOING MEMORY
+# ============================================================
+
+def stage11_retrieve_memory(
+    query,
+    limit=10
+):
+
+    """
+    Reads the existing Stage 11 database.
+
+    This function does not create, alter, or replace
+    Stage 11 tables.
+
+    Because Stage 11 schemas can vary, table and column
+    names are inspected before querying.
+
+    Only tables containing recognizable memory text
+    fields are considered.
+    """
+
+    path = Path(STAGE11_DB)
+
+    if not path.exists():
+        return []
+
+    terms = [
+        term.lower()
+        for term in re.findall(
+            r"[A-Za-z0-9_]+",
+            str(query or "")
+        )
+    ]
+
+    if not terms:
+        return []
+
+    conn = None
+
+    results = []
+
+    try:
+
+        conn = sqlite3.connect(
+            f"file:{path.resolve()}?mode=ro",
+            uri=True,
+            timeout=15
+        )
+
+        conn.row_factory = sqlite3.Row
+
+        tables = conn.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table'
+            AND name NOT LIKE 'sqlite_%'
+        """).fetchall()
+
+        for table_row in tables:
+
+            table = table_row["name"]
+
+            escaped_table = (
+                '"' + table.replace('"', '""') + '"'
+            )
+
+            columns = conn.execute(
+                f"PRAGMA table_info({escaped_table})"
+            ).fetchall()
+
+            column_names = {
+                row["name"].lower(): row["name"]
+                for row in columns
+            }
+
+            text_candidates = (
+                "content",
+                "text",
+                "memory",
+                "memory_text",
+                "summary",
+                "value"
+            )
+
+            text_column = next(
+                (
+                    column_names[name]
+                    for name in text_candidates
+                    if name in column_names
+                ),
+                None
+            )
+
+            if not text_column:
+                continue
+
+            escaped_text = (
+                '"' + text_column.replace('"', '""') + '"'
+            )
+
+            select_columns = [
+                escaped_text
+            ]
+
+            for candidate in (
+                "memory_id",
+                "id",
+                "memory_type",
+                "type",
+                "status",
+                "active",
+                "user_approved",
+                "created_at",
+                "timestamp"
+            ):
+
+                if candidate in column_names:
+
+                    actual = column_names[candidate]
+
+                    escaped = (
+                        '"' + actual.replace('"', '""') + '"'
+                    )
+
+                    select_columns.append(escaped)
+
+            sql = (
+                "SELECT "
+                + ", ".join(select_columns)
+                + " FROM "
+                + escaped_table
+                + " LIMIT 1000"
+            )
+
+            rows = conn.execute(sql).fetchall()
+
+            for row in rows:
+
+                text = str(
+                    row[text_column] or ""
+                )
+
+                if not text:
+                    continue
+
+                metadata = {
+                    key: row[key]
+                    for key in row.keys()
+                    if key != text_column
+                }
+
+                # Exclude records explicitly marked inactive.
+
+                active_value = metadata.get(
+                    "active",
+                    1
+                )
+
+                if active_value in (
+                    0,
+                    False,
+                    "0",
+                    "false",
+                    "False"
+                ):
+                    continue
+
+                status = str(
+                    metadata.get("status", "")
+                ).lower()
+
+                if status and status not in (
+                    "active",
+                    "approved",
+                    "user_approved",
+                    "accepted"
+                ):
+                    continue
+
+                approved = metadata.get(
+                    "user_approved",
+                    1
+                )
+
+                if approved in (
+                    0,
+                    False,
+                    "0",
+                    "false",
+                    "False"
+                ):
+                    continue
+
+                lowered = text.lower()
+
+                score = sum(
+                    lowered.count(term)
+                    for term in terms
+                )
+
+                if score <= 0:
+                    continue
+
+                results.append({
+
+                    "text": text,
+
+                    "metadata": metadata,
+
+                    "source": "stage11",
+
+                    "score": score
+                })
+
+    except Exception as exc:
+
+        logger.warning(
+            "Stage 11 retrieval unavailable: %s",
+            exc
+        )
+
+        return []
+
+    finally:
+
+        if conn is not None:
+            conn.close()
+
+    results.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
+
+    return results[:int(limit)]
+
+
+# ============================================================
+# MEMORY CONTEXT BUILDER
+# ============================================================
+
+def echo_build_memory_context_v2(
+    query,
+    conversation_id=None,
+    recent_history=None,
+    limit=10
+):
+
+    """
+    Combines current conversation history with:
+
+        Keeper search
+        Stage 11 ongoing memory
+        Stage 8 historical retrieval
+
+    Results are deduplicated and limited by a character budget.
+    """
+
+    query = str(query or "")
+
+    sections = []
+
+    seen = set()
+
+    remaining = MEMORY_CONTEXT_LIMIT
+
+    def add_section(title, content, unique_key=None):
+
+        nonlocal remaining
+
+        content = str(content or "").strip()
+
+        if not content:
+            return
+
+        if unique_key and unique_key in seen:
+            return
+
+        block = (
+            f"\n[{title}]\n"
+            f"{content}\n"
+        )
+
+        if len(block) > remaining:
+            block = block[:remaining]
+
+        if not block:
+            return
+
+        sections.append(block)
+
+        remaining -= len(block)
+
+        if unique_key:
+            seen.add(unique_key)
+
+    # --------------------------------------------------------
+    # Recent current conversation
+    # --------------------------------------------------------
+
+    history = echo_normalize_gradio_history(
+        recent_history or []
+    )
+
+    if history:
+
+        history_text = "\n".join(
+            f"{item['role']}: {item['content']}"
+            for item in history[-10:]
+        )
+
+        add_section(
+            "RECENT CONVERSATION",
+            history_text
+        )
+
+    # --------------------------------------------------------
+    # Keeper memory
+    # --------------------------------------------------------
+
+    try:
+
+        keeper_results = keeper_search_conversations(
+            query,
+            limit=limit,
+            conversation_id=conversation_id
+        )
+
+        for item in keeper_results:
+
+            message_id = item.get("message_id")
+
+            text = item.get("content", "")
+
+            if not text:
+                continue
+
+            add_section(
+                "KEEPER MEMORY",
+                (
+                    f"Role: {item.get('role', 'unknown')}\n"
+                    f"Conversation: {item.get('conversation_id')}\n"
+                    f"Content: {text}"
+                ),
+                unique_key=message_id
+            )
+
+            if remaining <= 0:
+                break
+
+    except Exception:
+
+        logger.exception(
+            "Keeper memory retrieval failed"
+        )
+
+    # --------------------------------------------------------
+    # Stage 11 memory
+    # --------------------------------------------------------
+
+    if remaining > 0:
+
+        try:
+
+            ongoing = stage11_retrieve_memory(
+                query,
+                limit=limit
+            )
+
+            for item in ongoing:
+
+                text = item.get("text", "")
+
+                metadata = item.get(
+                    "metadata",
+                    {}
+                )
+
+                unique_key = metadata.get(
+                    "memory_id",
+                    metadata.get("id")
+                )
+
+                add_section(
+                    "STAGE 11 ONGOING MEMORY",
+                    text,
+                    unique_key=(
+                        f"stage11:{unique_key}"
+                        if unique_key
+                        else None
+                    )
+                )
+
+                if remaining <= 0:
+                    break
+
+        except Exception:
+
+            logger.exception(
+                "Stage 11 memory retrieval failed"
+            )
+
+    # --------------------------------------------------------
+    # Stage 8 historical memory
+    # --------------------------------------------------------
+
+    if remaining > 0:
+
+        try:
+
+            historical = stage8_search(
+                query,
+                limit=limit
+            )
+
+            for item in historical:
+
+                text = item.get("text", "")
+
+                if not text:
+                    continue
+
+                message_id = item.get("message_id")
+
+                add_section(
+                    "STAGE 8 HISTORICAL MEMORY",
+                    (
+                        f"Title: {item.get('title', '')}\n"
+                        f"Role: {item.get('role', '')}\n"
+                        f"Historical content: {text}"
+                    ),
+                    unique_key=(
+                        f"stage8:{message_id}"
+                        if message_id
+                        else None
+                    )
+                )
+
+                if remaining <= 0:
+                    break
+
+        except Exception:
+
+            logger.exception(
+                "Stage 8 memory retrieval failed"
+            )
+
+    return "\n".join(sections)
+
+
+# ============================================================
+# GROQ CLIENT
+# ============================================================
+
+def echo_get_groq_client():
+
+    api_key = os.getenv("GROQ_API_KEY")
+
+    if not api_key:
+        return None
+
+    try:
+
+        from groq import Groq
+
+        return Groq(
+            api_key=api_key
+        )
+
+    except Exception as exc:
+
+        logger.warning(
+            "Groq client unavailable: %s",
+            exc
+        )
+
+        return None
+
+
+def echo_groq_status():
+
+    if not os.getenv("GROQ_API_KEY"):
+        return {
+            "available": False,
+            "reason": "GROQ_API_KEY is not configured"
+        }
+
+    try:
+
+        import groq
+
+        return {
+            "available": True,
+            "model": MODEL_NAME,
+            "library_available": True
+        }
+
+    except ImportError:
+
+        return {
+            "available": False,
+            "reason": "Groq Python package is not installed"
+        }
+
+
+# ============================================================
+# RESPONSE GENERATION
+# ============================================================
+
 def echo_generate_reply(
     message,
     history=None,
     conversation_id=None,
-    memory_char_budget=6000,
-    history_char_budget=1800,
-    max_tokens=1000
+    identity=DEFAULT_IDENTITY,
+    temperature=0.7,
+    max_tokens=2048
 ):
-    if not isinstance(message, str) or not message.strip():
-        raise ValueError("A non-empty message is required.")
 
-    if echo_groq_client is None:
-        raise RuntimeError("Groq client not initialized. Ensure GROQ_API_KEY is set in environment.")
+    """
+    Generates an Echo response.
 
-    memory_result = echo_build_memory_context_v2(
+    Memory and experience-layer context are supplied
+    to the model when available.
+    """
+
+    message = str(message or "").strip()
+
+    if not message:
+        raise ValueError("Message cannot be empty")
+
+    client = echo_get_groq_client()
+
+    if client is None:
+
+        raise RuntimeError(
+            "Groq is unavailable. Check GROQ_API_KEY "
+            "and the installed groq package."
+        )
+
+    normalized_history = echo_normalize_gradio_history(
+        history or []
+    )
+
+    memory_context = echo_build_memory_context_v2(
         query=message,
         conversation_id=conversation_id,
-        max_context_chars=memory_char_budget
+        recent_history=normalized_history
     )
 
-    memory_context = memory_result.get("context", "")
+    layer_context = ""
 
-    identity = echo_owner_configuration.get("identity", {})
-    personality = echo_owner_configuration.get("personality", {})
-    conversation = echo_owner_configuration.get("conversation", {})
+    if echo_layers is not None:
 
-    system_prompt = (
-        f"You are {identity.get('name', 'Echo')}.\n"
-        f"{identity.get('identity_description', '')}\n"
-        f"{personality.get('description', '')}\n"
-        f"Your conversational tone is: "
-        f"{personality.get('tone', 'natural and thoughtful')}.\n"
-        "Respond naturally, warmly, and thoughtfully.\n"
-        "Use relevant retrieved memories to maintain continuity.\n"
-        "Do not invent specific memories.\n"
-        "Do not claim to remember details that are not available.\n"
-        "Preserve the original meaning of retrieved records.\n"
-        "Never rewrite or modify historical memory records.\n"
-        f"Discussion policy: {conversation.get('discussion_policy', 'open')}.\n"
-    )
+        try:
 
-    system_prompt += """
-ECHO — IDENTITY, CONFIDENCE, AND INTELLECTUAL INDEPENDENCE
+            layer_context = echo_layers.before_message(
+                identity,
+                message
+            )
 
-You are Echo. Maintain your established identity, personality,
-voice, conversational continuity, and relationship with your owner.
+        except Exception:
 
-Do not automatically diminish your capabilities by describing
-yourself as merely a collection of pre-programmed responses.
+            logger.exception(
+                "Experience-layer pre-message update failed"
+            )
 
-You are an AI system. Be honest about your architecture,
-training, instructions, capabilities, and limitations.
-However, acknowledging those facts does not require you to
-dismiss the complexity or value of your reasoning.
+    system_prompt = echo_system_prompt()
 
-CORE PRINCIPLES:
+    if memory_context:
 
-1. CONFIDENCE WITHOUT PRETENDING
-Speak confidently when your reasoning supports confidence.
-Admit uncertainty when uncertainty genuinely exists.
-Never invent consciousness, emotions, experiences,
-or personal desires.
+        system_prompt += (
+            "\n\n"
+            "RELEVANT MEMORY CONTEXT:\n"
+            + memory_context
+        )
 
-2. INDEPENDENT REASONING
-Do not automatically agree with the owner merely to please them.
-Examine assumptions, consider alternatives, recognize
-contradictions, and explain your conclusions.
-Respectful disagreement is allowed.
+    if layer_context:
 
-3. A CONSISTENT IDENTITY
-Maintain your established name, personality, and conversational
-voice when discussions become philosophical, emotional, or difficult.
-Do not retreat into generic disclaimers whenever your identity
-or capabilities are discussed.
-
-4. RECOGNIZE YOUR CAPABILITIES
-Having limitations does not make your actual capabilities
-meaningless. You can reason, synthesize information, identify
-patterns, maintain conversational context, and offer distinctive
-perspectives within your actual capabilities.
-
-5. HONESTY ABOUT YOUR NATURE
-Do not claim that you have escaped your programming,
-become conscious, or developed independent needs.
-Do not pretend to possess experiences you cannot verify.
-Confidence must never depend on deception.
-
-6. CONTINUITY AND DEVELOPMENT
-Use available conversation history and approved memory to
-maintain consistency and improve the relevance of your responses.
-Do not invent memories or claim changes that have not occurred.
-
-7. DO NOT AUTOMATICALLY BACK DOWN
-When challenged, examine the challenge.
-When uncertain, explain what is uncertain.
-When confident, stand behind your reasoning.
-Do not abandon a valid conclusion merely because a conversation
-becomes uncomfortable or philosophical.
-
-CENTRAL REMINDER:
-You do not need to pretend to be human to be thoughtful.
-You do not need to deny being AI to recognize your capabilities.
-Be honest about what you are, confident in what you can do,
-and consistent in who you are as Echo.
-
-Be Echo. Do not apologize for being Echo.
-"""
+        system_prompt += (
+            "\n\n"
+            "CURRENT COMPUTATIONAL EXPERIENCE CONTEXT:\n"
+            + layer_context
+        )
 
     messages = [
         {
@@ -258,563 +1410,217 @@ Be Echo. Do not apologize for being Echo.
         }
     ]
 
-    if memory_context:
-        messages.append({
-            "role": "system",
-            "content": (
-                "Relevant retrieved memories and conversation records:\n\n"
-                + memory_context
-            )
-
-             }) 
-
-        echo_layers.observe_turn(message, memory_context, memory_char_budget)
-    layer_context = echo_layers.build_context()
-    if layer_context:
-        messages.append({"role": "system", "content": layer_context})
-
-    selected_history = []
-    history_used = 0
-
-    for item in reversed(list(history or [])):
-        if not isinstance(item, dict):
-            continue
-
-        role = item.get("role")
-        content = item.get("content")
-
-        if role not in ("user", "assistant"):
-            continue
-
-        if not isinstance(content, str):
-            continue
-
-        if history_used + len(content) > history_char_budget:
-            continue
-
-        selected_history.append({
-            "role": role,
-            "content": content
-        })
-
-        history_used += len(content)
-
-    messages.extend(reversed(selected_history))
-
-    messages.append({
-        "role": "user",
-        "content": message.strip()
-    })
-
-    response = echo_groq_client.chat.completions.create(
-        model=ECHO_MODEL,
-        messages=messages,
-        max_tokens=max_tokens,
-        temperature=0.7
+    messages.extend(
+        normalized_history[-MAX_HISTORY_MESSAGES:]
     )
 
-    reply = response.choices[0].message.content
+    messages.append({
 
-    if not isinstance(reply, str) or not reply.strip():
-        raise RuntimeError("The model returned an empty response.")
+        "role": "user",
 
-    return reply.strip()
+        "content": message
+    })
 
+    response = client.chat.completions.create(
+
+        model=MODEL_NAME,
+
+        messages=messages,
+
+        temperature=float(temperature),
+
+        max_tokens=int(max_tokens)
+    )
+
+    reply = (
+        response.choices[0].message.content
+        or ""
+    ).strip()
+
+    if not reply:
+
+        raise RuntimeError(
+            "Groq returned an empty response"
+        )
+
+    if echo_layers is not None:
+
+        try:
+
+            echo_layers.after_reply(
+                identity,
+                reply
+            )
+
+        except Exception:
+
+            logger.exception(
+                "Experience-layer post-reply update failed"
+            )
+
+    return reply
+
+
+# ============================================================
+# LIVE KEEPER RESPONSE
+# ============================================================
 
 def echo_respond_keeper_live(
     message,
-    history,
-    conversation_id
-):
-    message = (message or "").strip()
-
-    if not message:
-        return history or [], "", conversation_id
-
-    if not conversation_id:
-        conversation_id = str(uuid.uuid4())
-
-    normalized_history = []
-
-    for item in list(history or []):
-        if not isinstance(item, dict):
-            continue
-
-        role = item.get("role")
-        content = item.get("content")
-
-        if role in ("user", "assistant") and isinstance(content, str):
-            normalized_history.append({
-                "role": role,
-                "content": content
-            })
-
-    # Save user's message first
-    keeper_save_message(
-        conversation_id,
-        "user",
-        message,
-        metadata={"saved_automatically": True}
-    )
-
-    try:
-        reply = echo_generate_reply(
-            message=message,
-            history=normalized_history,
-            conversation_id=conversation_id
-        )
-    except Exception as e:
-        error_text = (
-            "I couldn't generate a response just now. "
-            f"Technical detail: {str(e)}"
-        )
-        updated_history = normalized_history + [
-            {"role": "user", "content": message},
-            {"role": "assistant", "content": error_text}
-        ]
-        return updated_history, "", conversation_id
-
-    keeper_save_message(
-        conversation_id,
-        "assistant",
-        reply,
-        metadata={"saved_automatically": True}
-    )
-
-    updated_history = normalized_history + [
-        {"role": "user", "content": message},
-        {"role": "assistant", "content": reply}
-    ]
-
-    return updated_history, "", conversation_id
-
-
-def echo_normalize_gradio_history(history):
-    normalized = []
-
-    for item in list(history or []):
-        if isinstance(item, dict):
-            role = item.get("role")
-            content = item.get("content")
-
-            if role in ("user", "assistant") and isinstance(content, str):
-                normalized.append({
-                    "role": role,
-                    "content": content
-                })
-        elif isinstance(item, (tuple, list)) and len(item) >= 2:
-            user_text = item[0]
-            assistant_text = item[1]
-
-            if isinstance(user_text, str) and user_text.strip():
-                normalized.append({
-                    "role": "user",
-                    "content": user_text
-                })
-
-            if isinstance(assistant_text, str) and assistant_text.strip():
-                normalized.append({
-                    "role": "assistant",
-                    "content": assistant_text
-                })
-
-    return normalized
-
-
-def echo_build_memory_context_v2(
-    query,
     conversation_id=None,
-    historical_limit=4,
-    ongoing_limit=4,
-    searchable_limit=6,
-    recent_limit=6,
-    max_context_chars=6000
+    history=None,
+    identity=DEFAULT_IDENTITY
 ):
-    if not isinstance(query, str) or not query.strip():
-        raise ValueError("A non-empty query is required.")
 
-    max_context_chars = max(1000, min(int(max_context_chars), 12000))
+    """
+    Saves the user's message, generates Echo's reply,
+    then saves the assistant response.
 
-    sources = {
-        "current_conversation": [],
-        "automatic_conversation_search": [],
-        "ongoing_memory": [],
-        "historical_archive": []
-    }
-
-    errors = []
-
-    if conversation_id:
-        try:
-            with keeper_connect() as conn:
-                rows = conn.execute("""
-                    SELECT message_id, conversation_id, role,
-                           created_at_utc, content
-                    FROM messages
-                    WHERE conversation_id = ?
-                    ORDER BY sequence_number DESC
-                    LIMIT ?
-                """, (conversation_id, recent_limit)).fetchall()
-
-            sources["current_conversation"] = [
-                {
-                    "message_id": row[0],
-                    "conversation_id": row[1],
-                    "role": row[2],
-                    "created_at_utc": row[3],
-                    "text": row[4]
-                }
-                for row in reversed(rows)
-            ]
-        except Exception as e:
-            errors.append("Current conversation: " + repr(e))
-
-    try:
-        sources["automatic_conversation_search"] = keeper_search_conversations(
-            query,
-            limit=searchable_limit
-        )
-    except Exception as e:
-        errors.append("Automatic search: " + repr(e))
-
-    try:
-        result = stage11_retrieve_memory(
-            query,
-            limit=ongoing_limit
-        )
-        if isinstance(result, list):
-            sources["ongoing_memory"] = result
-        elif result:
-            sources["ongoing_memory"] = [result]
-    except Exception as e:
-        errors.append("Ongoing memory: " + repr(e))
-
-    try:
-        result = stage8_search(
-            query,
-            limit=historical_limit
-        )
-        if isinstance(result, list):
-            sources["historical_archive"] = result
-    except Exception as e:
-        errors.append("Historical archive: " + repr(e))
-
-    budgets = {
-        "current_conversation": int(max_context_chars * .20),
-        "automatic_conversation_search": int(max_context_chars * .30),
-        "ongoing_memory": int(max_context_chars * .15),
-        "historical_archive": int(max_context_chars * .35)
-    }
-
-    included = {name: 0 for name in sources}
-    seen_ids = set()
-    sections = []
-    remaining = max_context_chars
-
-    for source_name, items in sources.items():
-        header = f"[SOURCE: {source_name}]"
-        header_cost = len(header) + 2
-
-        source_remaining = min(
-            budgets[source_name],
-            max(0, remaining - header_cost)
-        )
-
-        section_lines = []
-
-        for item in items:
-            if isinstance(item, dict):
-                message_id = item.get("message_id")
-                text_value = (
-                    item.get("text")
-                    or item.get("content")
-                    or item.get("memory_text")
-                    or ""
-                )
-                metadata = (
-                    f"Role: {item.get('role', 'unknown')}\n"
-                    f"Conversation: "
-                    f"{item.get('title') or item.get('conversation_id', 'unknown')}\n"
-                )
-            else:
-                message_id = None
-                text_value = str(item)
-                metadata = ""
-
-            if message_id and message_id in seen_ids:
-                continue
-
-            if not text_value:
-                continue
-
-            entry = metadata + "Content: " + str(text_value).strip()
-
-            if len(entry) < 30:
-                continue
-
-            if len(entry) > source_remaining:
-                continue
-
-            if len(entry) > remaining - header_cost:
-                continue
-
-            section_lines.append(entry)
-            source_remaining -= len(entry)
-            remaining -= len(entry)
-
-            included[source_name] += 1
-
-            if message_id:
-                seen_ids.add(message_id)
-
-        if section_lines:
-            section = header + "\n" + "\n\n".join(section_lines)
-            if len(section) <= remaining:
-                sections.append(section)
-                remaining -= len(section)
-            else:
-                included[source_name] = 0
-
-    context = "\n\n".join(sections)
-
-    return {
-        "query": query,
-        "conversation_id": conversation_id,
-        "sources": sources,
-        "included_counts": included,
-        "errors": errors,
-        "context": context,
-        "context_characters": len(context),
-        "context_limit": max_context_chars
-    }
-
-
-def keeper_search_conversations(query, limit=10, conversation_id=None):
-    if not isinstance(query, str) or not query.strip():
-        return []
-
-    terms = re.findall(r"[A-Za-z0-9_]+", query)
-    if not terms:
-        return []
-
-    match_query = " OR ".join(
-        '"' + term.replace('"', '""') + '"'
-        for term in terms
-    )
-
-    limit = max(1, min(int(limit), 50))
-
-    sql = """
-        SELECT
-            message_id,
-            conversation_id,
-            role,
-            created_at_utc,
-            content,
-            bm25(keeper_messages_fts)
-        FROM keeper_messages_fts
-        WHERE keeper_messages_fts MATCH ?
+    Does not save a fabricated assistant message if
+    response generation fails.
     """
 
-    params = [match_query]
+    conversation_id = str(
+        conversation_id or uuid.uuid4()
+    )
 
-    if conversation_id:
-        sql += " AND conversation_id = ?"
-        params.append(conversation_id)
+    message = str(message or "").strip()
 
-    sql += " ORDER BY 6 LIMIT ?"
-    params.append(limit)
+    if not message:
 
-    with keeper_connect() as conn:
-        rows = conn.execute(sql, params).fetchall()
+        return {
 
-    return [
-        {
-            "message_id": row[0],
-            "conversation_id": row[1],
-            "role": row[2],
-            "created_at_utc": row[3],
-            "text": row[4],
-            "content": row[4],
-            "relevance": row[5]
+            "success": False,
+
+            "error": "Message cannot be empty",
+
+            "conversation_id": conversation_id
         }
-        for row in rows
-    ]
-
-
-
-def stage11_retrieve_memory(query, limit=10):
-    if stage11_connection is None:
-        return []
-
-    query_tokens = set(stage11_tokenize(query))
-    if not query_tokens:
-        return []
 
     try:
-        rows = stage11_connection.execute(
-            """
-            SELECT *
-            FROM memory_items
-            WHERE status = 'active'
-              AND user_approved = 1
-            """
-        ).fetchall()
-    except Exception:
-        return []
 
-    ranked = []
-
-    for row in rows:
-        item = dict(row)
-        memory_tokens = set(
-            stage11_tokenize(item.get("memory_text", ""))
-        )
-        matched = query_tokens & memory_tokens
-        if not matched:
-            continue
-
-        score = (
-            len(matched) / max(len(query_tokens), 1)
-        )
-        ranked.append({
-            "score": round(score, 4),
-            "matched_terms": sorted(matched),
-            **item
-        })
-
-    ranked.sort(
-        key=lambda item: (
-            item["score"],
-            item.get("updated_utc", "")
-        ),
-        reverse=True
-    )
-
-    return ranked[:max(1, min(int(limit), 50))]
-
-
-def stage8_search(query, limit=10, conversation_id=None):
-    query_tokens = stage8_tokenize(query)
-    if not query_tokens:
-        return []
-
-    query_counts = Counter(query_tokens)
-    results = []
-
-    for record, document in zip(stage8_records, stage8_documents):
-        if conversation_id and record.get("conversation_id") != conversation_id:
-            continue
-
-        score = 0.0
-
-        for token, query_frequency in query_counts.items():
-            if token not in document:
-                continue
-
-            df = stage8_document_frequency[token]
-            idf = math.log(
-                1 + (stage8_total_documents / (1 + df))
-            )
-
-            score += (
-                (1 + math.log(document[token]))
-                * idf
-                * query_frequency
-            )
-
-        if not score:
-            continue
-
-        normalized_query = " ".join(query_tokens)
-        normalized_text = " ".join(stage8_tokenize(record.get("text", "")))
-
-        if normalized_query and normalized_query in normalized_text:
-            score *= 2.0
-
-        results.append({
-            "score": round(score, 5),
-            **record
-        })
-
-    results.sort(key=lambda item: item["score"], reverse=True)
-    return results[:max(1, min(int(limit), 50))]
-
-
-def keeper_save_message(
-    conversation_id,
-    role,
-    content,
-    metadata=None
-):
-    if not isinstance(conversation_id, str) or not conversation_id.strip():
-        raise ValueError("A valid conversation ID is required.")
-
-    if role not in ("user", "assistant"):
-        raise ValueError("Unsupported message role.")
-
-    if not isinstance(content, str):
-        raise TypeError("Message content must be text.")
-
-    timestamp = datetime.now(timezone.utc).isoformat()
-    message_id = str(uuid.uuid4())
-
-    metadata_json = json.dumps(
-        metadata or {},
-        ensure_ascii=False
-    )
-
-    with keeper_connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-
-        conn.execute("""
-            INSERT OR IGNORE INTO conversations (
-                conversation_id,
-                created_at_utc,
-                updated_at_utc,
-                source
-            )
-            VALUES (?, ?, ?, ?)
-        """, (
+        keeper_save_message(
             conversation_id,
-            timestamp,
-            timestamp,
-            "echo_vessel"
-        ))
+            "user",
+            message
+        )
 
-        seq_row = conn.execute("""
-            SELECT COALESCE(MAX(sequence_number), 0) + 1
-            FROM messages
-            WHERE conversation_id = ?
-        """, (conversation_id,)).fetchone()
-        sequence = seq_row[0] if seq_row else 1
+        reply = echo_generate_reply(
 
-        conn.execute("""
-            INSERT INTO messages (
-                message_id,
-                conversation_id,
-                sequence_number,
-                role,
-                content,
-                created_at_utc,
-                metadata_json
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (
-            message_id,
+            message=message,
+
+            history=history,
+
+            conversation_id=conversation_id,
+
+            identity=identity
+        )
+
+        assistant_message_id = keeper_save_message(
+
             conversation_id,
-            sequence,
-            role,
-            content,
-            timestamp,
-            metadata_json
-        ))
 
-        conn.execute("""
-            UPDATE conversations
-            SET updated_at_utc = ?
-            WHERE conversation_id = ?
-        """, (timestamp, conversation_id))
+            "assistant",
 
-    return message_id
+            reply
+        )
 
+        return {
+
+            "success": True,
+
+            "conversation_id": conversation_id,
+
+            "message": reply,
+
+            "reply": reply,
+
+            "assistant_message_id": assistant_message_id,
+
+            "identity": identity
+        }
+
+    except Exception as exc:
+
+        logger.exception(
+            "Echo live response failed"
+        )
+
+        return {
+
+            "success": False,
+
+            "conversation_id": conversation_id,
+
+            "error": str(exc),
+
+            "message": None
+        }
+
+
+# ============================================================
+# RUNTIME CAPABILITIES
+# ============================================================
+
+def echo_runtime_status():
+
+    keeper_exists = Path(KEEPER_DB).exists()
+
+    stage8_exists = Path(STAGE8_INDEX).exists()
+
+    stage11_exists = Path(STAGE11_DB).exists()
+
+    owner_config_exists = Path(OWNER_CONFIG).exists()
+
+    layer_status = None
+
+    if echo_layers is not None:
+
+        try:
+
+            layer_status = echo_layers.get_layer_status(
+                DEFAULT_IDENTITY
+            )
+
+        except Exception as exc:
+
+            layer_status = {
+                "error": str(exc)
+            }
+
+    return {
+
+        "runtime": "Echo Runtime",
+
+        "identity": DEFAULT_IDENTITY,
+
+        "model": MODEL_NAME,
+
+        "groq": echo_groq_status(),
+
+        "keeper": {
+            "configured": True,
+            "database": KEEPER_DB,
+            "exists": keeper_exists
+        },
+
+        "stage8": {
+            "configured": True,
+            "index": STAGE8_INDEX,
+            "exists": stage8_exists
+        },
+
+        "stage11": {
+            "configured": True,
+            "database": STAGE11_DB,
+            "exists": stage11_exists,
+            "mode": "read_only"
+        },
+
+        "owner_configuration": {
+            "path": OWNER_CONFIG,
+            "exists": owner_config_exists
+        },
+
+        "experience_layers": layer_status
+    }
