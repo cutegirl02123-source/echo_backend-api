@@ -41,6 +41,10 @@ from contextlib import contextmanager
 from typing import Optional, Any
 from datetime import datetime, timezone
 
+    import echo_archive_search
+except ImportError:
+    echo_archive_search = None
+
 
 logger = logging.getLogger("echo.runtime")
 
@@ -1269,6 +1273,26 @@ def echo_build_memory_context_v2(
 
         if unique_key:
             seen.add(unique_key)
+
+        # --------------------------------------------------------
+    # Historical Archive Files (pt1, pt2, pt3)
+    # --------------------------------------------------------
+    if echo_archive_search is not None and remaining > 0:
+        try:
+            archive_results = echo_archive_search.search_archives(query, limit=5)
+            for item in archive_results:
+                text = item.get("text", "")
+                if not text:
+                    continue
+                add_section(
+                    "CONVERSATION ARCHIVE (" + item.get("source", "json") + ")",
+                    f"Title: {item.get('title', '')}\nRole: {item.get('role', '')}\nContent: {text}"
+                )
+                if remaining <= 0:
+                    break
+        except Exception as e:
+            logger.exception("Archive memory search failed: %s", e)
+
 
     # --------------------------------------------------------
     # Recent current conversation
