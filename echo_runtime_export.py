@@ -463,21 +463,18 @@ def echo_normalize_gradio_history(history):
 # ============================================================
 # KEEPER MESSAGE STORAGE
 # ============================================================
-
 def keeper_save_message(
     conversation_id,
     role,
     content,
     title=None
 ):
-
     """
-    Saves a conversation message.
+    Saves a message using the actual existing Keeper schema.
 
-    Writes in the layout Echo's existing memory uses
-    (created_at_utc, sequence_number).
-
-    Returns the saved message ID.
+    Preserves existing conversation and message records.
+    Inspects available columns before inserting.
+    Does not assume metadata_json or title exists.
     """
 
     if role not in ("user", "assistant", "system"):
@@ -488,10 +485,7 @@ def keeper_save_message(
     )
 
     message_id = str(uuid.uuid4())
-
     content = str(content or "")
-
-    now = time.time()
 
     now_utc = datetime.now(
         timezone.utc
@@ -499,149 +493,199 @@ def keeper_save_message(
 
     with keeper_connection() as conn:
 
-        # ----------------------------------------------------
-        # Inspect the actual existing conversation schema.
-        # ----------------------------------------------------
+        # ------------------------------------------------
+        # Inspect conversations schema
+        # ------------------------------------------------
 
-        columns = {
-            row["name"]
-            for row in conn.execute(
-                "PRAGMA table_info(conversations)"
-            ).fetchall()
+        conversation_info = conn.execute(
+            "PRAGMA table_info(conversations)"
+        ).fetchall()
+
+        conversation_columns = {
+            row["name"]: row
+            for row in conversation_info
         }
 
-        if "conversation_id" not in columns:
-
+        if "conversation_id" not in conversation_columns:
             raise RuntimeError(
                 "Keeper conversations table is missing "
                 "conversation_id."
             )
 
-        # ----------------------------------------------------
-        # Build an insert using only columns that exist.
-        # ----------------------------------------------------
-
-        insert_values = {
-            "conversation_id": conversation_id,
-            "title": title or "Echo Conversation",
-            "created_at": now,
-            "updated_at": now,
-            "created_at_utc": now_utc,
-            "updated_at_utc": now_utc,
-            "source": "echo_vessel"
-        }
-
-        available_values = {
-            key: value
-            for key, value in insert_values.items()
-            if key in columns
-        }
-
-        insert_columns = list(
-            available_values.keys()
-        )
-
-        placeholders = ", ".join(
-            "?"
-            for _ in insert_columns
-        )
-
-        column_sql = ", ".join(
-            '"' + column.replace('"', '""') + '"'
-            for column in insert_columns
-        )
-
-        values = [
-            available_values[column]
-            for column in insert_columns
-        ]
-
-        conn.execute(
-            f"""
-                INSERT OR IGNORE INTO conversations (
-                    {column_sql}
-                )
-                VALUES ({placeholders})
+        existing_conversation = conn.execute(
+            """
+            SELECT conversation_id
+            FROM conversations
+            WHERE conversation_id = ?
             """,
-            values
-        )
+            (conversation_id,)
+        ).fetchone()
 
-        # ----------------------------------------------------
-        # Update whichever timestamp columns exist.
-        # ----------------------------------------------------
+        if not existing_conversation:
 
-        timestamp_updates = {}
+            conversation_values = {
+                "conversation_id": conversation_id,
+                "created_at_utc": now_utc,
+                "updated_at_utc": now_utc,
+                "source": "echo_vessel"
+            }
 
-        if "updated_at" in columns:
+            available = {
+                key: value
+                for key, value in conversation_values.items()
+                if key in conversation_columns
+            }
 
-            timestamp_updates["updated_at"] = now
+            columns = list(available.keys())
 
-        if "updated_at_utc" in columns:
-
-            timestamp_updates["updated_at_utc"] = now_utc
-
-        if "title" in columns and title:
-
-            timestamp_updates["title"] = title
-
-        if timestamp_updates:
-
-            assignments = ", ".join(
-                '"' + column.replace('"', '""') + '" = ?'
-                for column in timestamp_updates
+            sql_columns = ", ".join(
+                '"' + column.replace('"', '""') + '"'
+                for column in columns
             )
 
-            update_values = list(
-                timestamp_updates.values()
-            )
-
-            update_values.append(
-                conversation_id
+            placeholders = ", ".join(
+                "?" for _ in columns
             )
 
             conn.execute(
                 f"""
+                INSERT INTO conversations ({sql_columns})
+                VALUES ({placeholders})
+                """,
+                [available[column] for column in columns]
+            )
+
+        else:
+
+            updates = {}
+
+            if "updated_at_utc" in conversation_columns:
+                updates["updated_at_utc"] = now_utc
+
+            if "updated_at" in conversation_columns:
+                updates["updated_at"] = time.time()
+
+            if "title" in conversation_columns and title:
+                updates["title"] = title
+
+            if updates:
+
+                assignments = ", ".join(
+                    '"' + column.replace('"', '""') + '" = ?'
+                    for column in updates
+                )
+
+                conn.execute(
+                    f"""
                     UPDATE conversations
                     SET {assignments}
                     WHERE conversation_id = ?
-                """,
-                update_values
+                    """,
+                    list(updates.values()) + [conversation_id]
+                )
+
+        # ------------------------------------------------
+        # Inspect messages schema
+        # ------------------------------------------------
+
+        message_info = conn.execute(
+            "PRAGMA table_info(messages)"
+        ).fetchall()
+
+        message_columns = {
+            row["name"]: row
+            for row in message_info
+        }
+
+        required_fields = (
+            "message_id",
+            "conversation_id",
+            "sequence_number",
+            "role",
+            "content"
+        )
+
+        missing = [
+            field
+            for field in required_fields
+            if field not in message_columns
+        ]
+
+        if missing:
+            raise RuntimeError(
+                "Keeper messages table is missing required "
+                "columns: " + ", ".join(missing)
             )
 
-        # ----------------------------------------------------
-        # Save the actual message, in the layout Echo's
-        # memory already uses. The database's own triggers
-        # add it to the search index.
-        # ----------------------------------------------------
+        # ------------------------------------------------
+        # Generate next sequence number
+        # ------------------------------------------------
 
-        sequence_row = conn.execute("""
+        sequence_row = conn.execute(
+            """
             SELECT COALESCE(MAX(sequence_number), 0) + 1
             FROM messages
             WHERE conversation_id = ?
-        """, (conversation_id,)).fetchone()
+            """,
+            (conversation_id,)
+        ).fetchone()
 
-        sequence = sequence_row[0] if sequence_row else 1
+        sequence = int(sequence_row[0])
 
-        conn.execute("""
-            INSERT INTO messages (
-                message_id,
-                conversation_id,
-                sequence_number,
-                role,
-                content,
-                created_at_utc,
-                metadata_json
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (
-            message_id,
-            conversation_id,
-            sequence,
-            role,
-            content,
-            now_utc,
-            "{}"
-        ))
+        # ------------------------------------------------
+        # Build message using only existing columns
+        # ------------------------------------------------
+
+        message_values = {
+            "message_id": message_id,
+            "conversation_id": conversation_id,
+            "sequence_number": sequence,
+            "role": role,
+            "content": content,
+            "created_at_utc": now_utc,
+            "metadata_json": "{}",
+            "created_at": time.time()
+        }
+
+        available = {
+            key: value
+            for key, value in message_values.items()
+            if key in message_columns
+        }
+
+        # Check for other required columns without defaults.
+        for column, info in message_columns.items():
+
+            if column in available:
+                continue
+
+            if info["notnull"] and info["dflt_value"] is None:
+                if info["pk"] == 0:
+                    raise RuntimeError(
+                        "Keeper messages table has an additional "
+                        "required column that this runtime does "
+                        "not yet know how to populate: "
+                        + column
+                    )
+
+        columns = list(available.keys())
+
+        sql_columns = ", ".join(
+            '"' + column.replace('"', '""') + '"'
+            for column in columns
+        )
+
+        placeholders = ", ".join(
+            "?" for _ in columns
+        )
+
+        conn.execute(
+            f"""
+            INSERT INTO messages ({sql_columns})
+            VALUES ({placeholders})
+            """,
+            [available[column] for column in columns]
+        )
 
     return message_id
 
