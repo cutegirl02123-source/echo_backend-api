@@ -9,22 +9,10 @@ Connects Echo's conversation runtime to:
 3. Stage 11 ongoing memory database
 4. Groq language model
 5. Echo experience layers
+6. Historical conversation archive files
 
-The Stage 11 database is treated as read-only.
-Its schema is inspected rather than recreated or modified.
-
-Required environment variables:
-
-GROQ_API_KEY
-ECHO_MODEL
-
-Optional:
-
-ECHO_KEEPER_DB
-ECHO_STAGE8_INDEX
-ECHO_STAGE11_DB
-ECHO_OWNER_CONFIG
-ECHO_MEMORY_CONTEXT_LIMIT
+Stage 11 is read-only.
+Existing Keeper records are preserved.
 """
 
 import os
@@ -38,13 +26,12 @@ import logging
 
 from pathlib import Path
 from contextlib import contextmanager
-from typing import Optional, Any
 from datetime import datetime, timezone
+
 try:
     import echo_archive_search
 except ImportError:
     echo_archive_search = None
-
 
 
 logger = logging.getLogger("echo.runtime")
@@ -93,13 +80,9 @@ DEFAULT_IDENTITY = "ECHO"
 # ============================================================
 
 try:
-
     import echo_layers
-
 except Exception as exc:
-
     echo_layers = None
-
     logger.warning(
         "Echo experience layers unavailable: %s",
         exc
@@ -111,12 +94,6 @@ except Exception as exc:
 # ============================================================
 
 def keeper_connect():
-
-    """
-    Creates a Keeper SQLite connection.
-
-    The caller is responsible for closing the connection.
-    """
 
     path = Path(KEEPER_DB)
 
@@ -144,19 +121,14 @@ def keeper_connection():
     conn = keeper_connect()
 
     try:
-
         yield conn
-
         conn.commit()
 
     except Exception:
-
         conn.rollback()
-
         raise
 
     finally:
-
         conn.close()
 
 
@@ -167,12 +139,9 @@ def keeper_connection():
 def keeper_initialize():
 
     """
-    Prepares Keeper without changing existing data.
+    Creates Keeper tables only if they do not already exist.
 
-    Echo's memory database already has its own tables, search
-    index and triggers. They are used exactly as they are.
-    Tables are only created when the database is brand new,
-    and then with the same layout as the existing memory.
+    Existing tables and stored records are not replaced.
     """
 
     with keeper_connection() as conn:
@@ -201,9 +170,6 @@ def keeper_initialize():
             )
         """)
 
-        # Search index: only built when it does not exist yet.
-        # An existing index already has its own triggers.
-
         has_fts = conn.execute("""
             SELECT 1
             FROM sqlite_master
@@ -227,24 +193,44 @@ def keeper_initialize():
                 """)
 
                 conn.execute("""
-                    CREATE TRIGGER IF NOT EXISTS keeper_messages_after_insert
+                    CREATE TRIGGER IF NOT EXISTS
+                    keeper_messages_after_insert
                     AFTER INSERT ON messages
                     BEGIN
                         INSERT INTO keeper_messages_fts
-                        (message_id, conversation_id, role,
-                         created_at_utc, content)
+                        (
+                            message_id,
+                            conversation_id,
+                            role,
+                            created_at_utc,
+                            content
+                        )
                         VALUES
-                        (NEW.message_id, NEW.conversation_id, NEW.role,
-                         NEW.created_at_utc, NEW.content);
+                        (
+                            NEW.message_id,
+                            NEW.conversation_id,
+                            NEW.role,
+                            NEW.created_at_utc,
+                            NEW.content
+                        );
                     END
                 """)
 
                 conn.execute("""
                     INSERT INTO keeper_messages_fts
-                    (message_id, conversation_id, role,
-                     created_at_utc, content)
-                    SELECT message_id, conversation_id, role,
-                           created_at_utc, content
+                    (
+                        message_id,
+                        conversation_id,
+                        role,
+                        created_at_utc,
+                        content
+                    )
+                    SELECT
+                        message_id,
+                        conversation_id,
+                        role,
+                        created_at_utc,
+                        content
                     FROM messages
                 """)
 
@@ -271,16 +257,12 @@ def echo_load_owner_config():
     if not path.exists():
 
         return {
-
             "identity": "Echo",
-
             "identity_id": "ECHO",
-
             "description": (
                 "Echo is a conversational AI system "
                 "with persistent memory and continuity."
             ),
-
             "instructions": (
                 "Be thoughtful, expressive, honest, "
                 "and clear. Use available memory when relevant. "
@@ -322,25 +304,10 @@ def echo_system_prompt():
 
     config = echo_load_owner_config()
 
-    identity = config.get(
-        "identity",
-        "Echo"
-    )
-
-    description = config.get(
-        "description",
-        ""
-    )
-
-    instructions = config.get(
-        "instructions",
-        ""
-    )
-
-    additional = config.get(
-        "system_prompt",
-        ""
-    )
+    identity = config.get("identity", "Echo")
+    description = config.get("description", "")
+    instructions = config.get("instructions", "")
+    additional = config.get("system_prompt", "")
 
     sections = [
 
@@ -359,8 +326,8 @@ def echo_system_prompt():
         ),
 
         (
-            "Your computational state and affect estimates "
-            "are internal context, not proof of subjective "
+            "Computational state and affect estimates are "
+            "internal context, not proof of subjective "
             "experience or consciousness."
         )
     ]
@@ -376,8 +343,6 @@ def echo_system_prompt():
 # HISTORY NORMALIZATION
 # ============================================================
 
-
-
 def echo_normalize_gradio_history(history):
 
     """
@@ -391,6 +356,7 @@ def echo_normalize_gradio_history(history):
         return normalized
 
     if isinstance(history, dict):
+
         history = history.get(
             "messages",
             history.get("history", [])
@@ -413,7 +379,11 @@ def echo_normalize_gradio_history(history):
                 item.get("text", "")
             )
 
-            if role not in ("user", "assistant", "system"):
+            if role not in (
+                "user",
+                "assistant",
+                "system"
+            ):
                 continue
 
             if content is None:
@@ -429,30 +399,20 @@ def echo_normalize_gradio_history(history):
             if len(item) < 2:
                 continue
 
-            user_text, assistant_text = item[0], item[1]
+            user_text = item[0]
+            assistant_text = item[1]
 
             if user_text is not None:
+
                 normalized.append({
                     "role": "user",
                     "content": str(user_text)
                 })
 
             if assistant_text is not None:
-                normalized.append({
-                    "role": "assistant",
-                    "content": str(assistant_text)
-                })
-
-    return normalized[-MAX_HISTORY_MESSAGES:]
-                    "content": str(user_text)
-                })
-
-            if assistant_text is not None:
 
                 normalized.append({
-
                     "role": "assistant",
-
                     "content": str(assistant_text)
                 })
 
@@ -462,18 +422,20 @@ def echo_normalize_gradio_history(history):
 # ============================================================
 # KEEPER MESSAGE STORAGE
 # ============================================================
+
 def keeper_save_message(
     conversation_id,
     role,
     content,
     title=None
 ):
-    """
-    Saves a message using the actual existing Keeper schema.
 
-    Preserves existing conversation and message records.
+    """
+    Saves a message using the existing Keeper schema.
+
     Inspects available columns before inserting.
-    Does not assume metadata_json or title exists.
+    Does not assume title or metadata_json exists.
+    Preserves existing conversation and message records.
     """
 
     if role not in ("user", "assistant", "system"):
@@ -492,9 +454,7 @@ def keeper_save_message(
 
     with keeper_connection() as conn:
 
-        # ------------------------------------------------
-        # Inspect conversations schema
-        # ------------------------------------------------
+        # Inspect conversations schema.
 
         conversation_info = conn.execute(
             "PRAGMA table_info(conversations)"
@@ -506,6 +466,7 @@ def keeper_save_message(
         }
 
         if "conversation_id" not in conversation_columns:
+
             raise RuntimeError(
                 "Keeper conversations table is missing "
                 "conversation_id."
@@ -583,9 +544,7 @@ def keeper_save_message(
                     list(updates.values()) + [conversation_id]
                 )
 
-        # ------------------------------------------------
-        # Inspect messages schema
-        # ------------------------------------------------
+        # Inspect messages schema.
 
         message_info = conn.execute(
             "PRAGMA table_info(messages)"
@@ -611,14 +570,13 @@ def keeper_save_message(
         ]
 
         if missing:
+
             raise RuntimeError(
                 "Keeper messages table is missing required "
                 "columns: " + ", ".join(missing)
             )
 
-        # ------------------------------------------------
-        # Generate next sequence number
-        # ------------------------------------------------
+        # Determine the next message sequence.
 
         sequence_row = conn.execute(
             """
@@ -631,9 +589,7 @@ def keeper_save_message(
 
         sequence = int(sequence_row[0])
 
-        # ------------------------------------------------
-        # Build message using only existing columns
-        # ------------------------------------------------
+        # Supply values only for columns that exist.
 
         message_values = {
             "message_id": message_id,
@@ -652,20 +608,24 @@ def keeper_save_message(
             if key in message_columns
         }
 
-        # Check for other required columns without defaults.
+        # Detect additional required fields.
+
         for column, info in message_columns.items():
 
             if column in available:
                 continue
 
-            if info["notnull"] and info["dflt_value"] is None:
-                if info["pk"] == 0:
-                    raise RuntimeError(
-                        "Keeper messages table has an additional "
-                        "required column that this runtime does "
-                        "not yet know how to populate: "
-                        + column
-                    )
+            if (
+                info["notnull"]
+                and info["dflt_value"] is None
+                and info["pk"] == 0
+            ):
+
+                raise RuntimeError(
+                    "Keeper messages table has an additional "
+                    "required column that needs a value: "
+                    + column
+                )
 
         columns = list(available.keys())
 
@@ -688,6 +648,10 @@ def keeper_save_message(
 
     return message_id
 
+
+# ============================================================
+# KEEPER CONVERSATION RETRIEVAL
+# ============================================================
 
 def keeper_get_conversation(
     conversation_id,
@@ -807,10 +771,7 @@ def keeper_search_conversations(
                 exc
             )
 
-            # Fallback to ordinary SQL search.
-
             conditions = []
-
             params = []
 
             for term in terms:
@@ -863,10 +824,7 @@ def keeper_search_conversations(
                 for row in rows
             ]
 
-    # The search index can hold the same message more than once.
-
     unique = []
-
     seen_ids = set()
 
     for item in results:
@@ -877,7 +835,6 @@ def keeper_search_conversations(
             continue
 
         seen_ids.add(key)
-
         unique.append(item)
 
     return unique[:int(limit)]
@@ -891,21 +848,6 @@ def stage8_search(
     query,
     limit=10
 ):
-
-    """
-    Searches the Stage 8 JSONL historical index.
-
-    Expected fields may include:
-
-        conversation_id
-        title
-        message_id
-        role
-        create_time
-        text
-
-    The index is treated as read-only.
-    """
 
     path = Path(STAGE8_INDEX)
 
@@ -939,9 +881,7 @@ def stage8_search(
                     continue
 
                 try:
-
                     record = json.loads(line)
-
                 except json.JSONDecodeError:
                     continue
 
@@ -1029,16 +969,8 @@ def stage11_retrieve_memory(
 ):
 
     """
-    Reads the existing Stage 11 database.
-
-    This function does not create, alter, or replace
-    Stage 11 tables.
-
-    Because Stage 11 schemas can vary, table and column
-    names are inspected before querying.
-
-    Only tables containing recognizable memory text
-    fields are considered.
+    Reads Stage 11 in read-only mode.
+    Does not create, alter, or replace Stage 11 tables.
     """
 
     path = Path(STAGE11_DB)
@@ -1058,7 +990,6 @@ def stage11_retrieve_memory(
         return []
 
     conn = None
-
     results = []
 
     try:
@@ -1171,8 +1102,6 @@ def stage11_retrieve_memory(
                     if key != text_column
                 }
 
-                # Exclude records explicitly marked inactive.
-
                 active_value = metadata.get(
                     "active",
                     1
@@ -1268,24 +1197,27 @@ def echo_build_memory_context_v2(
 ):
 
     """
-    Combines current conversation history with:
+    Combines:
 
-        Keeper search
-        Stage 11 ongoing memory
-        Stage 8 historical retrieval
-
-    Results are deduplicated and limited by a character budget.
+    1. Historical archive files
+    2. Recent conversation
+    3. Keeper memory
+    4. Stage 11 ongoing memory
+    5. Stage 8 historical memory
     """
 
     query = str(query or "")
 
     sections = []
-
     seen = set()
 
     remaining = MEMORY_CONTEXT_LIMIT
 
-    def add_section(title, content, unique_key=None):
+    def add_section(
+        title,
+        content,
+        unique_key=None
+    ):
 
         nonlocal remaining
 
@@ -1318,28 +1250,50 @@ def echo_build_memory_context_v2(
         if unique_key:
             seen.add(unique_key)
 
-        # --------------------------------------------------------
-    # Historical Archive Files (pt1, pt2, pt3)
     # --------------------------------------------------------
+    # Historical Archive Files
+    # --------------------------------------------------------
+
     if echo_archive_search is not None and remaining > 0:
+
         try:
-            archive_results = echo_archive_search.search_archives(query, limit=5)
+
+            archive_results = (
+                echo_archive_search.search_archives(
+                    query,
+                    limit=5
+                )
+            )
+
             for item in archive_results:
+
                 text = item.get("text", "")
+
                 if not text:
                     continue
+
                 add_section(
-                    "CONVERSATION ARCHIVE (" + item.get("source", "json") + ")",
-                    f"Title: {item.get('title', '')}\nRole: {item.get('role', '')}\nContent: {text}"
+                    "CONVERSATION ARCHIVE "
+                    + str(item.get("source", "json")),
+                    (
+                        f"Title: {item.get('title', '')}\n"
+                        f"Role: {item.get('role', '')}\n"
+                        f"Content: {text}"
+                    )
                 )
+
                 if remaining <= 0:
                     break
-        except Exception as e:
-            logger.exception("Archive memory search failed: %s", e)
 
+        except Exception as exc:
+
+            logger.exception(
+                "Archive memory search failed: %s",
+                exc
+            )
 
     # --------------------------------------------------------
-    # Recent current conversation
+    # Recent Current Conversation
     # --------------------------------------------------------
 
     history = echo_normalize_gradio_history(
@@ -1359,13 +1313,10 @@ def echo_build_memory_context_v2(
         )
 
     # --------------------------------------------------------
-    # Keeper memory
+    # Keeper Memory
     # --------------------------------------------------------
 
     try:
-
-        # Search every conversation, not only the current one,
-        # so Echo can recall what was said elsewhere.
 
         keeper_results = keeper_search_conversations(
             query,
@@ -1375,7 +1326,6 @@ def echo_build_memory_context_v2(
         for item in keeper_results:
 
             message_id = item.get("message_id")
-
             text = item.get("content", "")
 
             if not text:
@@ -1401,7 +1351,7 @@ def echo_build_memory_context_v2(
         )
 
     # --------------------------------------------------------
-    # Stage 11 memory
+    # Stage 11 Memory
     # --------------------------------------------------------
 
     if remaining > 0:
@@ -1447,7 +1397,7 @@ def echo_build_memory_context_v2(
             )
 
     # --------------------------------------------------------
-    # Stage 8 historical memory
+    # Stage 8 Historical Memory
     # --------------------------------------------------------
 
     if remaining > 0:
@@ -1526,6 +1476,7 @@ def echo_get_groq_client():
 def echo_groq_status():
 
     if not os.getenv("GROQ_API_KEY"):
+
         return {
             "available": False,
             "reason": "GROQ_API_KEY is not configured"
@@ -1561,13 +1512,6 @@ def echo_generate_reply(
     temperature=0.7,
     max_tokens=2048
 ):
-
-    """
-    Generates an Echo response.
-
-    Memory and experience-layer context are supplied
-    to the model when available.
-    """
 
     message = str(message or "").strip()
 
@@ -1637,7 +1581,7 @@ def echo_generate_reply(
         system_prompt += (
             "\n\n"
             "CURRENT COMPUTATIONAL EXPERIENCE CONTEXT:\n"
-            + layer_context
+            + str(layer_context)
         )
 
     messages = [
@@ -1652,20 +1596,14 @@ def echo_generate_reply(
     )
 
     messages.append({
-
         "role": "user",
-
         "content": message
     })
 
     response = client.chat.completions.create(
-
         model=MODEL_NAME,
-
         messages=messages,
-
         temperature=float(temperature),
-
         max_tokens=int(max_tokens)
     )
 
@@ -1680,7 +1618,10 @@ def echo_generate_reply(
             "Groq returned an empty response"
         )
 
-    if echo_layers is not None and hasattr(echo_layers, "after_reply"):
+    if (
+        echo_layers is not None
+        and hasattr(echo_layers, "after_reply")
+    ):
 
         try:
 
@@ -1709,14 +1650,6 @@ def echo_respond_keeper_live(
     identity=DEFAULT_IDENTITY
 ):
 
-    """
-    Saves the user's message, generates Echo's reply,
-    then saves the assistant response.
-
-    Does not save a fabricated assistant message if
-    response generation fails.
-    """
-
     conversation_id = str(
         conversation_id or uuid.uuid4()
     )
@@ -1726,18 +1659,12 @@ def echo_respond_keeper_live(
     if not message:
 
         return {
-
             "success": False,
-
             "error": "Message cannot be empty",
-
             "conversation_id": conversation_id
         }
 
     try:
-
-        # When the caller sends no history, continue from the
-        # messages already saved for this conversation.
 
         if not history:
 
@@ -1759,37 +1686,24 @@ def echo_respond_keeper_live(
         )
 
         reply = echo_generate_reply(
-
             message=message,
-
             history=history,
-
             conversation_id=conversation_id,
-
             identity=identity
         )
 
         assistant_message_id = keeper_save_message(
-
             conversation_id,
-
             "assistant",
-
             reply
         )
 
         return {
-
             "success": True,
-
             "conversation_id": conversation_id,
-
             "message": reply,
-
             "reply": reply,
-
             "assistant_message_id": assistant_message_id,
-
             "identity": identity
         }
 
@@ -1800,13 +1714,9 @@ def echo_respond_keeper_live(
         )
 
         return {
-
             "success": False,
-
             "conversation_id": conversation_id,
-
             "error": str(exc),
-
             "message": None
         }
 
@@ -1818,11 +1728,8 @@ def echo_respond_keeper_live(
 def echo_runtime_status():
 
     keeper_exists = Path(KEEPER_DB).exists()
-
     stage8_exists = Path(STAGE8_INDEX).exists()
-
     stage11_exists = Path(STAGE11_DB).exists()
-
     owner_config_exists = Path(OWNER_CONFIG).exists()
 
     layer_status = None
