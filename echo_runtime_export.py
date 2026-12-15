@@ -437,7 +437,193 @@ def keeper_save_message(
     Does not assume title or metadata_json exists.
     Preserves existing conversation and message records.
     """
+    if role not in ("user", "assistant", "system"):
+        raise ValueError("Invalid message role")
 
+    conversation_id = str(
+        conversation_id or uuid.uuid4()
+    )
+
+    message_id = str(uuid.uuid4())
+    content = str(content or "")
+
+    now_utc = datetime.now(
+        timezone.utc
+    ).isoformat()
+
+    with keeper_connection() as conn:
+
+        conversation_info = conn.execute(
+            "PRAGMA table_info(conversations)"
+        ).fetchall()
+
+        conversation_columns = {
+            row["name"]: row
+            for row in conversation_info
+        }
+
+        if "conversation_id" not in conversation_columns:
+            raise RuntimeError(
+                "Keeper conversations table is missing conversation_id."
+            )
+
+        existing = conn.execute(
+            """
+            SELECT conversation_id
+            FROM conversations
+            WHERE conversation_id = ?
+            """,
+            (conversation_id,)
+        ).fetchone()
+
+        if not existing:
+
+            values = {
+                "conversation_id": conversation_id,
+                "created_at_utc": now_utc,
+                "updated_at_utc": now_utc,
+                "source": "echo_vessel"
+            }
+
+            available = {
+                key: value
+                for key, value in values.items()
+                if key in conversation_columns
+            }
+
+            columns = list(available.keys())
+
+            sql_columns = ", ".join(
+                '"' + column + '"'
+                for column in columns
+            )
+
+            placeholders = ", ".join(
+                "?" for _ in columns
+            )
+
+            conn.execute(
+                f"""
+                INSERT INTO conversations ({sql_columns})
+                VALUES ({placeholders})
+                """,
+                [available[column] for column in columns]
+            )
+
+        else:
+
+            updates = {}
+
+            if "updated_at_utc" in conversation_columns:
+                updates["updated_at_utc"] = now_utc
+
+            if updates:
+
+                assignments = ", ".join(
+                    '"' + column + '" = ?'
+                    for column in updates
+                )
+
+                conn.execute(
+                    f"""
+                    UPDATE conversations
+                    SET {assignments}
+                    WHERE conversation_id = ?
+                    """,
+                    list(updates.values()) + [conversation_id]
+                )
+
+        message_info = conn.execute(
+            "PRAGMA table_info(messages)"
+        ).fetchall()
+
+        message_columns = {
+            row["name"]: row
+            for row in message_info
+        }
+
+        required = (
+            "message_id",
+            "conversation_id",
+            "sequence_number",
+            "role",
+            "content"
+        )
+
+        missing = [
+            column
+            for column in required
+            if column not in message_columns
+        ]
+
+        if missing:
+            raise RuntimeError(
+                "Keeper messages table is missing columns: "
+                + ", ".join(missing)
+            )
+
+        sequence_row = conn.execute(
+            """
+            SELECT COALESCE(MAX(sequence_number), 0) + 1
+            FROM messages
+            WHERE conversation_id = ?
+            """,
+            (conversation_id,)
+        ).fetchone()
+
+        sequence = int(sequence_row[0])
+
+        values = {
+            "message_id": message_id,
+            "conversation_id": conversation_id,
+            "sequence_number": sequence,
+            "role": role,
+            "content": content,
+            "created_at_utc": now_utc,
+            "metadata_json": "{}"
+        }
+
+        available = {
+            key: value
+            for key, value in values.items()
+            if key in message_columns
+        }
+
+        for column, info in message_columns.items():
+
+            if column in available:
+                continue
+
+            if (
+                info["notnull"]
+                and info["dflt_value"] is None
+                and info["pk"] == 0
+            ):
+                raise RuntimeError(
+                    "Additional required Keeper column: "
+                    + column
+                )
+
+        columns = list(available.keys())
+
+        sql_columns = ", ".join(
+            '"' + column + '"'
+            for column in columns
+        )
+
+        placeholders = ", ".join(
+            "?" for _ in columns
+        )
+
+        conn.execute(
+            f"""
+            INSERT INTO messages ({sql_columns})
+            VALUES ({placeholders})
+            """,
+            [available[column] for column in columns]
+        )
+
+    return message_id
     if role not in ("user", "assistant", "system"):
         raise ValueError("Invalid message role")
 
