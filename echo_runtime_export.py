@@ -376,18 +376,13 @@ def echo_system_prompt():
 # HISTORY NORMALIZATION
 # ============================================================
 
+
+
 def echo_normalize_gradio_history(history):
 
     """
-    Accepts common Gradio history formats:
-
-    [(user, assistant), ...]
-
-    [{"role": "user", "content": "..."}, ...]
-
-    [{"role": "assistant", "content": "..."}, ...]
-
-    Returns OpenAI-compatible message dictionaries.
+    Accepts common Gradio history formats and returns
+    OpenAI-compatible message dictionaries.
     """
 
     normalized = []
@@ -396,7 +391,6 @@ def echo_normalize_gradio_history(history):
         return normalized
 
     if isinstance(history, dict):
-
         history = history.get(
             "messages",
             history.get("history", [])
@@ -426,9 +420,7 @@ def echo_normalize_gradio_history(history):
                 continue
 
             normalized.append({
-
                 "role": role,
-
                 "content": str(content)
             })
 
@@ -440,11 +432,18 @@ def echo_normalize_gradio_history(history):
             user_text, assistant_text = item[0], item[1]
 
             if user_text is not None:
-
                 normalized.append({
-
                     "role": "user",
+                    "content": str(user_text)
+                })
 
+            if assistant_text is not None:
+                normalized.append({
+                    "role": "assistant",
+                    "content": str(assistant_text)
+                })
+
+    return normalized[-MAX_HISTORY_MESSAGES:]
                     "content": str(user_text)
                 })
 
