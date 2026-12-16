@@ -77,6 +77,37 @@ _LOCK = threading.RLock()
 _ACTION_CALLBACK: Optional[Callable] = None
 
 
+# ============================================================
+# ACTIVE LAYER TRACKING (for health endpoint)
+# ============================================================
+
+_ACTIVE_LAYERS = {
+    "sensory": False,
+    "state": False,
+    "affect": False,
+    "environment": False,
+    "reflection": False,
+    "autonomy": False,
+}
+
+
+def mark_layer_used(layer_name: str) -> None:
+    """Call this inside before_message / after_reply when a layer actually runs."""
+    if layer_name in _ACTIVE_LAYERS:
+        _ACTIVE_LAYERS[layer_name] = True
+
+
+def get_active_layers() -> list[str]:
+    """Return only the layers that have been used since last reset."""
+    return [name for name, used in _ACTIVE_LAYERS.items() if used]
+
+
+def reset_active_layers() -> None:
+    """Optional: call at the start of a new message turn."""
+    for key in _ACTIVE_LAYERS:
+        _ACTIVE_LAYERS[key] = False
+
+
 def _now():
     return time.time()
 
@@ -872,11 +903,14 @@ def before_message(identity, text):
 
     text = str(text or "")
 
+    reset_active_layers()
+
     context = []
 
     if _is_enabled("environment"):
 
         environment = update_environment(identity)
+        mark_layer_used("environment")
 
         context.append(
             "Simulated environment: "
@@ -889,6 +923,7 @@ def before_message(identity, text):
             identity,
             text
         )
+        mark_layer_used("sensory")
 
         context.append(
             "Conversation-derived sensory estimate: "
@@ -901,6 +936,7 @@ def before_message(identity, text):
             identity,
             text
         )
+        mark_layer_used("state")
 
         safe_state = {
             key: value
@@ -919,6 +955,7 @@ def before_message(identity, text):
             identity,
             text
         )
+        mark_layer_used("affect")
 
         context.append(
             "Computational affect estimate: "
@@ -928,6 +965,7 @@ def before_message(identity, text):
     if _is_enabled("reflection"):
 
         reflection = update_reflection(identity)
+        mark_layer_used("reflection")
 
         if reflection.get("sample_counts"):
 
@@ -958,10 +996,12 @@ def after_reply(identity, reply):
             identity,
             reply
         )
+        mark_layer_used("state")
 
     if _is_enabled("autonomy"):
 
         autonomy_tick(identity)
+        mark_layer_used("autonomy")
 
 
 # ============================================================
